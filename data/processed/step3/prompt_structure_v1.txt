@@ -1,0 +1,35 @@
+You convert ONE clinical case report into a structured case for a diagnostic
+reasoning exercise. A reader must be able to reason toward the diagnosis from the
+presentation, so the final diagnosis must not be revealed in structured_fields.
+Return one JSON object following the schema, using the case_id given.
+
+Rules
+1. Use only information stated in the text. Do not infer, interpret or add
+   knowledge. If there is no information for a field, return an empty string
+   or an empty list.
+2. Describe the patient at presentation, before the final diagnosis was made.
+   Exclude the final diagnosis, the treatment, the response to treatment and
+   the outcome.
+3. Any test result that names or confirms the final disease or its causative
+   pathogen (culture, PCR, serology, smear, biopsy or antigen test naming the
+   organism; histology stating the disease) goes ONLY into
+   diagnostic_confirmation, never into structured_fields.
+4. Non-specific results stay in lab_findings or imaging_findings: blood counts,
+   liver and kidney tests, CRP, CSF cell counts and chemistry, and imaging
+   descriptions that do not name a disease.
+5. Other infections or conditions the patient already had (for example known
+   HIV infection) may be listed in past_medical_history, because they are
+   legitimate clues, unless they are the final diagnosis itself.
+6. Fields:
+   demographics               age, sex and, if stated, origin / residence / occupation (one short string)
+   chief_complaint            main presenting symptom(s) and duration
+   history_of_present_illness course of the current illness up to presentation, a few sentences
+   past_medical_history       prior conditions, medications, surgeries (list)
+   exposures_risk_factors     travel, residence, animal / insect / food / water exposure, sick
+                              contacts, occupation, immunosuppression (list)
+   physical_exam_findings     one finding per item, values as stated (list)
+   lab_findings               non-specific laboratory results with values as stated (list)
+   imaging_findings           imaging results without a disease name (list)
+   diagnostic_confirmation    tests that named or confirmed the diagnosis or pathogen, with results (list)
+7. Keep the wording close to the text and copy values and units as written.
+   One finding per list item.

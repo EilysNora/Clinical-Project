@@ -1,0 +1,9 @@
+# Pipeline code and frozen files are always checked out with LF line endings, so
+# frozen hashes (rules / prompts) do not depend on core.autocrlf.
+scripts/** text eol=lf
+data/processed/**/*.txt text eol=lf
+data/processed/**/*.sha256 text eol=lf
+data/processed/**/*.csv text eol=lf
+requirements.txt text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

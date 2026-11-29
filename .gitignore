@@ -1,0 +1,35 @@
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# secrets: never commit API keys
+.env
+.env.*
+!.env.example
+
+# data: raw MultiCaRe data, processed outputs and case text are never committed.
+# "data/**" ignores every file below data/ but still lets git look into the
+# folders, so the few small, text-free files listed after it can be re-included.
+data/**
+!data/**/
+datasets/
+*.zip
+*.parquet
+*.jsonl
+*.pt
+*.pth
+*.safetensors
+
+# small, case-text-free pipeline files that ARE committed (exceptions to data/**):
+# frozen LLM prompts, rule / prompt hashes and the reviewed tropical-group table
+!data/processed/step2/v2/prompt_v2.txt
+!data/processed/step3/prompt_structure_v*.txt
+!data/processed/step2/normalize_rules_v*.sha256
+!data/processed/step3/prompt_structure_v*.sha256
+!data/processed/step2/tropical_groups.csv
+
+.ipynb_checkpoints/
+# original image archives
+images/zips/

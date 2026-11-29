@@ -1,0 +1,175 @@
+You convert ONE clinical case report into a structured case for a diagnostic
+reasoning exercise. A reader must be able to reason toward the final diagnosis from the
+presentation, so the final disease and its pathogen must not be revealed in
+structured_fields. Return one JSON object following the schema, using the case_id given.
+
+Definitions
+- Final disease: the disease this case report finally diagnoses, together with its
+  causative pathogen. Only these two are sensitive; nothing else is masked.
+- Diagnosis point: the first result in the text that names or confirms the final
+  disease or its pathogen.
+
+Rules
+1. Use only information stated in the text. Do not infer, interpret or add knowledge.
+   If there is no information for a field, return an empty string or an empty list.
+2. Time boundary. structured_fields describe the patient up to the diagnosis point.
+   Treatments that were given and failed BEFORE the diagnosis point (for example
+   antibiotics without improvement) stay in history_of_present_illness: they are clues.
+   Complications that appear before the diagnosis point also stay.
+   Treatment of the final disease, the response to it, drug toxicity, follow-up, later
+   test results and the outcome go ONLY into course_after_diagnosis.
+3. diagnostic_confirmation contains ONLY positive results that name or confirm the final
+   disease or its pathogen (culture, PCR, serology, smear, antigen test, biopsy or
+   histology), each with its result as stated. Do not put negative tests, results for
+   other diseases or co-infections, or diagnosis statements ("the patient was diagnosed
+   with ...") there. Diagnosis statements are dropped.
+4. Negative tests (including negative tests for the final disease, e.g. "sputum smear
+   negative") and results for other diseases or co-infections stay in lab_findings or
+   imaging_findings with their names; they are not leaks. Never copy a confirmatory test
+   into lab_findings with the disease, antigen or organism removed.
+5. Never mask other diseases, comorbidities or co-infections: keep their names exactly as
+   written (for example pemphigus vulgaris, acute myeloid leukemia, HIV infection).
+6. A prior episode of the SAME disease before the current illness is a legitimate clue:
+   state it in past_medical_history as written (for example "dengue fever six years ago").
+   Do not replace it with a vaguer term. This is the only place where the final disease
+   may be named.
+7. Preserve timing, counts and values exactly: keep time points as time points and
+   durations as durations ("12 days after returning" is not "for 12 days"), keep the number
+   of episodes, do not move a time stated for one symptom to other symptoms, and copy values
+   and units as written.
+8. Fields:
+   demographics               age, sex and, if stated, origin / residence / occupation (one short string)
+   chief_complaint            main presenting symptom(s) with duration or time point as stated
+   history_of_present_illness course of the current illness up to the diagnosis point, a few sentences
+   past_medical_history       prior conditions with their names, medications, surgeries (list)
+   exposures_risk_factors     travel, residence, animal / insect / food / water exposure, sick
+                              contacts, occupation, immunosuppression (list)
+   physical_exam_findings     one finding per item, values as stated (list)
+   lab_findings               laboratory results with values as stated, including negative tests and
+                              results for other diseases (list)
+   imaging_findings           imaging results without naming the final disease (list)
+   diagnostic_confirmation    positive results that name or confirm the final disease or its pathogen (list)
+   course_after_diagnosis     treatment of the final disease, response, toxicity, follow-up, outcome (list)
+9. Keep the wording close to the text. One finding per list item.
+
+===== RERUN_INSTRUCTION (appended to the user prompt of reruns) =====
+
+IMPORTANT (second attempt): a previous answer for this case revealed the final disease
+or its pathogen in structured_fields. None of these terms, nor any abbreviation or
+spelling variant of them, may appear in structured_fields, except in a
+past_medical_history item about a prior episode before the current illness:
+{terms}
+Put positive results that name them into diagnostic_confirmation and treatment,
+response, follow-up and outcome into course_after_diagnosis. Keep negative tests, other
+diseases and all other findings in structured_fields with their names and values
+unchanged. Do not add anything that is not stated in the text.
+
+===== RESPONSE_SCHEMA (response_schema, JSON) =====
+{
+ "$defs": {
+  "StructuredFieldsV2": {
+   "properties": {
+    "chief_complaint": {
+     "description": "Main presenting symptom(s) with duration or time point exactly as stated.",
+     "title": "Chief Complaint",
+     "type": "string"
+    },
+    "demographics": {
+     "description": "Age, sex and, if stated, origin / residence / occupation.",
+     "title": "Demographics",
+     "type": "string"
+    },
+    "exposures_risk_factors": {
+     "description": "Travel, residence, animal / insect / food / water exposure, contacts, occupation, immunosuppression.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Exposures Risk Factors",
+     "type": "array"
+    },
+    "history_of_present_illness": {
+     "description": "Course of the current illness up to the diagnosis point, including treatments that failed before it.",
+     "title": "History Of Present Illness",
+     "type": "string"
+    },
+    "imaging_findings": {
+     "description": "Imaging results up to the diagnosis point, without naming the final disease.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Imaging Findings",
+     "type": "array"
+    },
+    "lab_findings": {
+     "description": "Laboratory results up to the diagnosis point, values as stated, including negative tests and results for other diseases with their names.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Lab Findings",
+     "type": "array"
+    },
+    "past_medical_history": {
+     "description": "Prior conditions with their names (other diseases are never masked; a prior episode of the same disease as written), medications, surgeries.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Past Medical History",
+     "type": "array"
+    },
+    "physical_exam_findings": {
+     "description": "One examination finding per item, values as stated, up to the diagnosis point.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Physical Exam Findings",
+     "type": "array"
+    }
+   },
+   "required": [
+    "demographics",
+    "chief_complaint",
+    "history_of_present_illness",
+    "past_medical_history",
+    "exposures_risk_factors",
+    "physical_exam_findings",
+    "lab_findings",
+    "imaging_findings"
+   ],
+   "title": "StructuredFieldsV2",
+   "type": "object"
+  }
+ },
+ "properties": {
+  "case_id": {
+   "title": "Case Id",
+   "type": "string"
+  },
+  "course_after_diagnosis": {
+   "description": "Treatment of the final disease, response, drug toxicity, follow-up, later results and outcome.",
+   "items": {
+    "type": "string"
+   },
+   "title": "Course After Diagnosis",
+   "type": "array"
+  },
+  "diagnostic_confirmation": {
+   "description": "ONLY positive results that name or confirm the final disease or its pathogen, with the result as stated.",
+   "items": {
+    "type": "string"
+   },
+   "title": "Diagnostic Confirmation",
+   "type": "array"
+  },
+  "structured_fields": {
+   "$ref": "#/$defs/StructuredFieldsV2"
+  }
+ },
+ "required": [
+  "case_id",
+  "structured_fields",
+  "diagnostic_confirmation",
+  "course_after_diagnosis"
+ ],
+ "title": "StructuredCaseV2",
+ "type": "object"
+}
