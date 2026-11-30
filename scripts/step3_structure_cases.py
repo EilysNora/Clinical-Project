@@ -815,7 +815,11 @@ def main():
         """(json text, attempts, extra log fields) for the configured provider."""
         if provider == "gemini":
             resp, n = s2b.call_model(client, limiter, prompt, system_prompt, response_schema=cfg["schema"])
-            return resp.text, n, {}
+            um = getattr(resp, "usage_metadata", None)
+            usage = {} if um is None else {"prompt_tokens": um.prompt_token_count,
+                                           "completion_tokens": um.candidates_token_count,
+                                           "total_tokens": um.total_token_count}
+            return resp.text, n, usage
         text, info = client.structured(limiter, system_prompt, prompt, cfg["schema"])
         u = info["usage"]
         return text, info["attempts"], {"prompt_tokens": u.get("prompt_tokens"),
@@ -972,7 +976,7 @@ def main():
              f"{sum(r.get('attempts', 1) for r in reqs)} attempts (budget {budget}); status "
              + ", ".join(f"{k} {v}" for k, v in status.items())
              + (f"; tokens in {sum(r.get('prompt_tokens') or 0 for r in reqs)}, out "
-                f"{sum(r.get('completion_tokens') or 0 for r in reqs)}" if provider == "mistral" else ""),
+                f"{sum(r.get('completion_tokens') or 0 for r in reqs)}" if any("prompt_tokens" in r for r in reqs) else ""),
              f"- Leakage: {lab1} {len(hits1)} hits in {len(leak_cases)} cases; {lab2} {len(hits2)} hits in "
              f"{len({h['case_id'] for h in hits2})} cases",
              "- Hit classes: " + "; ".join(f"{k} {lab1} {count(all1, k)}, {lab2} {count(all2, k)}" for k in classes)]
