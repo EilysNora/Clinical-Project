@@ -5,6 +5,15 @@ python-dotenv==1.2.4     # loads GEMINI_API_KEY from .env (never committed)
 google-genai==3.6.1      # Gemini API (step 2b labels, step 3 structuring)
 pydantic==2.13.5         # JSON response schemas
 httpx==0.28.1            # Mistral chat completions (step 3, raw HTTP; MISTRAL_API_KEY in .env)
-# optional, only for scripts/checks/step3_token_estimate.py (large; not needed for labelling):
-# transformers==5.18.0
 tzdata==2026.4           # zoneinfo on Windows (daily quota resets at midnight Pacific time)
+
+# RAG retrieval (scripts/rag/, CPU only; checked on Windows 11 / Python 3.12.9, 2026-12-03:
+# binary wheels for win_amd64 cp312, `pip check` clean). PyPI's Windows torch wheel is CPU-only.
+torch==2.14.1
+transformers==5.18.0     # also used by scripts/checks/step3_token_estimate.py
+sentence-transformers==6.1.0
+faiss-cpu==1.15.1
+numpy==2.5.3
+
+# Evaluation (scripts/eval/): figures
+matplotlib==3.11.2
