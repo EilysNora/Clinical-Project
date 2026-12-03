@@ -25,7 +25,7 @@ Plague,yes,classic tropical,
 Tularemia,no,prefill: not tropical,
 Anthrax,no,prefill: not tropical,
 Yaws,yes,WHO NTD,
-Syphilis,no,prefill: not tropical,
+Syphilis,no,prefill: not tropical,~~
 Relapsing fever,yes,classic tropical,
 Lyme disease,no,prefill: not tropical,
 Cat scratch disease / bartonellosis,no,prefill: not tropical,
