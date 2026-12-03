@@ -29,6 +29,8 @@ datasets/
 !data/processed/step2/normalize_rules_v*.sha256
 !data/processed/step3/prompt_structure_v*.sha256
 !data/processed/step2/tropical_groups.csv
+# frozen group selection (hashes only; the CSVs stay local)
+!data/processed/step2/selection/selection.sha256
 
 .ipynb_checkpoints/
 # original image archives
