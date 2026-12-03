@@ -59,9 +59,22 @@ Sharding (2026-11-29; teammates label with their OWN Google account / API key):
     (it would label the teammates' cases too);
   - scripts/merge_shards.py checks the shard files and appends them to labels_raw.jsonl.
 
+Sub-shards (2026-12-03; a shard whose owner cannot run it is split among helpers):
+  - merge the shard's partial file first (merge_shards.py), then freeze once (no API):
+      python scripts/step2b_llm_labels.py --shard-index 3 --num-shards 5 --freeze-subs 3
+    -> shards/shard3_subs.json: the shard's cases NOT yet labelled (not in labels_raw.jsonl
+    nor in labels_raw_shard3.jsonl), split by sub = sha1("sub:" + case_id) % M;
+  - helper j runs --shard-index 3 --num-shards 5 --sub-index j --num-subs 3 and writes
+    labels_raw_shard3_sub{j}.jsonl, labels_errors_shard3_sub{j}.jsonl,
+    requests_log_shard3_sub{j}.jsonl, run_shard3_sub{j}.log; same prompt / model / batch
+    enforcement, 480 attempts/day on the helper's own key;
+  - once shard{i}_subs.json exists, --shard-index i without --sub-index is refused.
+
 Modes:
   full run : python scripts/step2b_llm_labels.py --shard-index 0 --num-shards 5   -> data/processed/step2/v2/
   teammate : python scripts/step2b_llm_labels.py --shard-index <i> --num-shards 5 -> labels_raw_shard<i>.jsonl
+  helper   : python scripts/step2b_llm_labels.py --shard-index 3 --num-shards 5 --sub-index <j> --num-subs 3
+             -> labels_raw_shard3_sub<j>.jsonl (needs shards/shard3_subs.json)
   pilot    : python scripts/step2b_llm_labels.py --pilot    -> data/processed/step2/v2/pilot/
   freeze   : python scripts/step2b_llm_labels.py --freeze-shards 5   (once, no API)
 
@@ -160,7 +173,7 @@ EXPECTED_PROMPT_SHA256 = "814c69cf8dda5df4621c71bcfeb312446aa5a921d90c5f8bcd96cd
 SHARD_DIR = Path("data/processed/step2/v2/shards")
 SNAPSHOT_PATH = SHARD_DIR / "done_snapshot.txt"
 SHARD_CONFIG_PATH = SHARD_DIR / "shard_config.json"
-SHARD_DAILY_BUDGET = 480       # default attempts per quota day for every shard (each person's own key)
+SHARD_DAILY_BUDGET = 480       # default attempts per quota day for every shard / sub-shard (each person's own key)
 
 log = logging.getLogger("step2b")
 
@@ -505,6 +518,61 @@ def load_shard_config() -> tuple:
     return cfg, snap
 
 
+def sub_of(case_id: str, num_subs: int) -> int:
+    """Second stable hash, independent of shard_of."""
+    return int(hashlib.sha1(("sub:" + case_id).encode("utf-8")).hexdigest(), 16) % num_subs
+
+
+def subs_path(shard_index: int) -> Path:
+    return SHARD_DIR / f"shard{shard_index}_subs.json"
+
+
+def load_subs(shard_index: int, cfg: dict):
+    """Sub-shard file of a shard, or None. Exits if it does not match shard_config / itself."""
+    p = subs_path(shard_index)
+    if not p.exists():
+        return None
+    subs = json.loads(p.read_text(encoding="utf-8"))
+    if (subs.get("shard_index"), subs.get("num_shards"), subs.get("shard_snapshot_sha256")) != (
+            shard_index, cfg["num_shards"], cfg["snapshot_sha256"][:16]):
+        sys.exit(f"{p} does not belong to shard {shard_index} of this shard_config.json; ask the owner")
+    m = subs["num_subs"]
+    ids = [c for j in range(m) for c in subs["cases"][str(j)]]
+    if ids_sha256(ids) != subs["cases_sha256"] or len(ids) != len(set(ids)) or any(
+            sub_of(c, m) != j for j in range(m) for c in subs["cases"][str(j)]):
+        sys.exit(f"{p} is corrupted (case list / hash / sub assignment); ask the owner for the file")
+    return subs
+
+
+def freeze_subs(shard_index: int, num_subs: int, cfg: dict, snapshot: set, out_dir: Path, input_path: str):
+    """Once per shard, no API: freeze the shard's still-unlabelled cases into sub-shards."""
+    p = subs_path(shard_index)
+    if p.exists():
+        sys.exit(f"{p} already exists; sub-shards are frozen once and never changed")
+    if shard_index < 1 or num_subs < 2:
+        sys.exit("--freeze-subs needs --shard-index >= 1 and M >= 2")
+    cases = pd.read_parquet(input_path, columns=["case_id"])["case_id"]
+    if ids_sha256(cases) != cfg["input_case_ids_sha256"]:
+        sys.exit(f"{input_path} is not the input file of the shard configuration")
+    assigned = {c for c in cases if c not in snapshot and shard_of(c, cfg["num_shards"]) == shard_index}
+    merged = {r["case_id"] for r in read_jsonl(out_dir / "labels_raw.jsonl")}
+    partial = {r["case_id"] for r in read_jsonl(out_dir / f"labels_raw_shard{shard_index}.jsonl")}
+    if partial - merged:
+        sys.exit(f"labels_raw_shard{shard_index}.jsonl has {len(partial - merged)} cases not merged yet; "
+                 "run scripts/merge_shards.py first")
+    todo = sorted(assigned - merged)
+    groups = {str(j): [c for c in todo if sub_of(c, num_subs) == j] for j in range(num_subs)}
+    subs = {"shard_index": shard_index, "num_shards": cfg["num_shards"],
+            "shard_snapshot_sha256": cfg["snapshot_sha256"][:16], "num_subs": num_subs,
+            "assignment": "sha1('sub:' + case_id) % num_subs over the shard's cases not in labels_raw.jsonl",
+            "shard_assigned": len(assigned), "already_labelled": len(assigned & merged),
+            "cases_sha256": ids_sha256(todo), "sub_sizes": {k: len(v) for k, v in groups.items()},
+            "created_at": dt.datetime.now().isoformat(timespec="seconds"), "cases": groups}
+    p.write_text(json.dumps(subs, indent=1) + "\n", encoding="utf-8")
+    log.info("Froze shard %d: %d assigned, %d already labelled, %d left -> %d sub-shards %s (%s)",
+             shard_index, len(assigned), len(assigned & merged), len(todo), num_subs, subs["sub_sizes"], p)
+
+
 def freeze_shards(num_shards: int, raw_path: Path, input_path: str):
     """Once: freeze the done list and the shard configuration (no API call)."""
     if SNAPSHOT_PATH.exists() or SHARD_CONFIG_PATH.exists():
@@ -576,6 +644,12 @@ def main():
                     help="number of shards (must equal shard_config.json)")
     ap.add_argument("--freeze-shards", "--freeze_shards", dest="freeze_shards", type=int, default=None,
                     help="once, no API: freeze labels_raw.jsonl's case_ids as the done snapshot for N shards")
+    ap.add_argument("--sub-index", "--sub_index", dest="sub_index", type=int, default=None,
+                    help="helper's sub-shard of --shard-index (needs shards/shard<i>_subs.json)")
+    ap.add_argument("--num-subs", "--num_subs", dest="num_subs", type=int, default=None,
+                    help="number of sub-shards (must equal shard<i>_subs.json)")
+    ap.add_argument("--freeze-subs", "--freeze_subs", dest="freeze_subs", type=int, default=None,
+                    help="once, no API, with --shard-index/--num-shards: split the shard's unlabelled cases into M")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -592,7 +666,14 @@ def main():
 
     # ---- sharding: enforced settings and per-shard files ------------------------------
     sharded = args.shard_index is not None or args.num_shards is not None
-    shard_cfg, snapshot, own_logs_only = None, None, False
+    shard_cfg, snapshot, own_logs_only, subs = None, None, False, None
+    use_sub = args.sub_index is not None or args.num_subs is not None
+    if (use_sub or args.freeze_subs) and not sharded:
+        sys.exit("--sub-index / --num-subs / --freeze-subs are valid only together with --shard-index / --num-shards")
+    if use_sub and (args.sub_index is None or args.num_subs is None):
+        sys.exit("give both --sub-index and --num-subs")
+    if use_sub and args.freeze_subs:
+        sys.exit("--freeze-subs cannot be combined with --sub-index / --num-subs")
     if sharded:
         if args.shard_index is None or args.num_shards is None:
             sys.exit("give both --shard-index and --num-shards")
@@ -605,12 +686,26 @@ def main():
                 or PROMPT_VERSION != shard_cfg["prompt_version"]:
             sys.exit(f"sharded runs use batch size {shard_cfg['batch_size']}, model {shard_cfg['model']}, "
                      f"prompt {shard_cfg['prompt_version']} only")
+        if args.freeze_subs:
+            freeze_subs(args.shard_index, args.freeze_subs, shard_cfg, snapshot, out_dir, args.input)
+            return
+        subs = load_subs(args.shard_index, shard_cfg)
+        if use_sub:
+            if subs is None:
+                sys.exit(f"{subs_path(args.shard_index)} missing: sub-shards of shard {args.shard_index} are not "
+                         "frozen (the owner sends this file)")
+            if args.num_subs != subs["num_subs"] or not 0 <= args.sub_index < args.num_subs:
+                sys.exit(f"--num-subs must be {subs['num_subs']} and 0 <= --sub-index < it")
+        elif subs is not None:
+            sys.exit(f"shard {args.shard_index} is split into sub-shards ({subs_path(args.shard_index)}): "
+                     f"run with --sub-index j --num-subs {subs['num_subs']}")
         if args.shard_index > 0:
             i = args.shard_index
-            raw_path, err_path = out_dir / f"labels_raw_shard{i}.jsonl", out_dir / f"labels_errors_shard{i}.jsonl"
-            req_path = out_dir / f"requests_log_shard{i}.jsonl"
+            stem = f"shard{i}" + (f"_sub{args.sub_index}" if use_sub else "")
+            raw_path, err_path = out_dir / f"labels_raw_{stem}.jsonl", out_dir / f"labels_errors_{stem}.jsonl"
+            req_path = out_dir / f"requests_log_{stem}.jsonl"
             own_logs_only = True          # own key: count only this shard's attempts
-            fh = logging.FileHandler(out_dir / f"run_shard{i}.log", encoding="utf-8")
+            fh = logging.FileHandler(out_dir / f"run_{stem}.log", encoding="utf-8")
             fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
             logging.getLogger().addHandler(fh)
         if args.daily_budget is None:
@@ -637,6 +732,10 @@ def main():
     if sharded:
         tag.update(shard_index=args.shard_index, num_shards=args.num_shards,
                    shard_snapshot_sha256=shard_cfg["snapshot_sha256"][:16])
+    if use_sub:
+        tag.update(sub_index=args.sub_index, num_subs=args.num_subs, subs_sha256=subs["cases_sha256"][:16])
+    shard_tag = {k: tag[k] for k in ("shard_index", "num_shards", "shard_snapshot_sha256",
+                                     "sub_index", "num_subs", "subs_sha256") if k in tag}
 
     # limits: CLI > learnt from the API (shared rate_limits.json) > defaults
     learnt = json.loads(SHARED_LIMITS_PATH.read_text()) if SHARED_LIMITS_PATH.exists() else {}
@@ -655,9 +754,14 @@ def main():
             sys.exit(f"{args.input} is not the input file of the shard configuration "
                      f"({len(cases)} cases, expected {shard_cfg['input_n']}); ask the owner for the data file")
         mine = [c for c in cases["case_id"] if c not in snapshot and shard_of(c, args.num_shards) == args.shard_index]
+        if use_sub:
+            frozen = set(subs["cases"][str(args.sub_index)])
+            if not frozen <= set(mine):
+                sys.exit(f"{subs_path(args.shard_index)} lists cases outside shard {args.shard_index}; ask the owner")
+            mine = [c for c in mine if c in frozen]
         cases = cases[cases["case_id"].isin(set(mine))].reset_index(drop=True)
-        log.info("Shard %d of %d: %d cases assigned (snapshot %d done cases)", args.shard_index, args.num_shards,
-                 len(cases), len(snapshot))
+        log.info("Shard %d of %d%s: %d cases assigned (snapshot %d done cases)", args.shard_index, args.num_shards,
+                 f", sub-shard {args.sub_index} of {args.num_subs}" if use_sub else "", len(cases), len(snapshot))
     done = {r["case_id"] for r in read_jsonl(raw_path)}
     todo = cases[~cases["case_id"].isin(done)].reset_index(drop=True)
     # likely tropical / neglected cases first; ties keep the input order (stable sort)
@@ -697,8 +801,7 @@ def main():
                 if cid in by_id:
                     rec = finalise(by_id[cid], texts[cid], args.batch_size, int(prio[cid]))
                     if sharded:
-                        rec.update(shard_index=args.shard_index, num_shards=args.num_shards,
-                                   shard_snapshot_sha256=tag["shard_snapshot_sha256"])
+                        rec.update(shard_tag)
                     append_jsonl(raw_path, rec)
                     n_ok += 1
                 else:

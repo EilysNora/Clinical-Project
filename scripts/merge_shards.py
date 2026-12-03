@@ -1,5 +1,6 @@
 """
-Merge teammates' step-2b shard files (labels_raw_shard<i>.jsonl) into labels_raw.jsonl.
+Merge teammates' step-2b shard files (labels_raw_shard<i>.jsonl) and helpers' sub-shard
+files (labels_raw_shard<i>_sub<j>.jsonl, see shards/shard<i>_subs.json) into labels_raw.jsonl.
 
 Every record is checked; only records that pass are appended to labels_raw.jsonl
 (after a backup copy). The shard files are never modified or deleted, so the merge can
@@ -14,6 +15,9 @@ Checks per record (reason code in merge_rejected.csv):
   not_in_input         case_id is not in keyword_filtered.parquet
   in_snapshot          case_id was already done before sharding (done_snapshot.txt)
   wrong_shard          sha1(case_id) % N is not this file's shard
+  sub_meta             (sub-shard files) sub_index / num_subs / subs_sha256 differ from
+                       shard<i>_subs.json
+  wrong_sub            (sub-shard files) case_id is not in this sub-shard's frozen list
   duplicate            case_id appears more than once in the shard files (first kept)
   conflict             case_id already in labels_raw.jsonl with a different record
                        (identical records = already_merged, not an error)
@@ -47,8 +51,8 @@ LABEL_KEYS = list(s2b.CaseLabel.model_fields)
 MIN_IDLE_SECONDS = 120
 
 
-def check(rec: dict, i: int, cfg: dict, input_ids: set, snapshot: set):
-    """Reason code if the record is rejected, else None."""
+def check(rec: dict, i: int, cfg: dict, input_ids: set, snapshot: set, j=None, subs=None):
+    """Reason code if the record is rejected, else None. j / subs: sub-shard file."""
     try:
         s2b.CaseLabel.model_validate({k: rec[k] for k in LABEL_KEYS if k in rec})
     except ValidationError as e:
@@ -69,6 +73,14 @@ def check(rec: dict, i: int, cfg: dict, input_ids: set, snapshot: set):
         return "in_snapshot", ""
     if s2b.shard_of(cid, cfg["num_shards"]) != i:
         return "wrong_shard", f"belongs to shard {s2b.shard_of(cid, cfg['num_shards'])}"
+    if j is not None:
+        if (rec.get("sub_index"), rec.get("num_subs"), rec.get("subs_sha256")) != (
+                j, subs["num_subs"], subs["cases_sha256"][:16]):
+            return "sub_meta", f"{rec.get('sub_index')} {rec.get('num_subs')} {rec.get('subs_sha256')}"
+        if cid not in subs["case_set"][j]:
+            return "wrong_sub", f"sub {s2b.sub_of(cid, subs['num_subs'])} by hash, not in sub {j}'s list"
+    elif "sub_index" in rec:
+        return "sub_meta", "sub-shard record in a plain shard file"
     return None
 
 
@@ -96,41 +108,61 @@ def main():
         sys.exit(f"no shard files found ({v2 / 'labels_raw_shard*.jsonl'})")
 
     accepted, rejected, seen = [], [], {}
-    stats = {}
+    stats, file_stats, subs_of = {}, {}, {}
     for f in files:
-        m = re.search(r"labels_raw_shard(\d+)\.jsonl$", f)
+        m = re.search(r"labels_raw_shard(\d+)(?:_sub(\d+))?\.jsonl$", f)
         if not m or not 1 <= int(m.group(1)) < n:
-            sys.exit(f"{f}: file name must be labels_raw_shard<i>.jsonl with 1 <= i < {n}")
+            sys.exit(f"{f}: file name must be labels_raw_shard<i>.jsonl or labels_raw_shard<i>_sub<j>.jsonl "
+                     f"with 1 <= i < {n}")
         i = int(m.group(1))
+        j = None if m.group(2) is None else int(m.group(2))
+        subs = None
+        if j is not None:
+            if i not in subs_of:
+                subs_of[i] = s2b.load_subs(i, cfg)
+                if subs_of[i] is None:
+                    sys.exit(f"{f}: sub-shard file but {s2b.subs_path(i)} is missing")
+                subs_of[i]["case_set"] = {int(k): set(v) for k, v in subs_of[i]["cases"].items()}
+            subs = subs_of[i]
+            if not 0 <= j < subs["num_subs"]:
+                sys.exit(f"{f}: sub index {j} outside 0..{subs['num_subs'] - 1} of {s2b.subs_path(i)}")
+        label = f"{i}" + ("" if j is None else f" sub{j}")
         st = stats.setdefault(i, Counter())
+        fst = file_stats.setdefault(label, Counter())
         for ln, line in enumerate(open(f, encoding="utf-8"), 1):
             if not line.strip():
                 continue
             st["lines"] += 1
+            fst["lines"] += 1
             try:
                 rec = json.loads(line)
                 cid = rec["case_id"]
             except (json.JSONDecodeError, KeyError, TypeError):
-                rejected.append({"shard": i, "line": ln, "case_id": None, "reason": "invalid_json", "detail": line[:100]})
+                rejected.append({"shard": label, "line": ln, "case_id": None, "reason": "invalid_json",
+                                 "detail": line[:100]})
                 st["rejected"] += 1
+                fst["rejected"] += 1
                 continue
-            res = check(rec, i, cfg, input_ids, snapshot)
+            res = check(rec, i, cfg, input_ids, snapshot, j, subs)
             if res is None and cid in seen:
-                res = ("duplicate", f"first in shard {seen[cid]}")
+                res = ("duplicate", f"first in {seen[cid]}")
             if res is None and cid in existing:
                 if existing[cid] == rec:
                     st["already_merged"] += 1
-                    seen[cid] = i
+                    fst["already_merged"] += 1
+                    seen[cid] = f"shard {label}"
                     continue
                 res = ("conflict", "already in labels_raw.jsonl with a different record")
             if res:
-                rejected.append({"shard": i, "line": ln, "case_id": cid, "reason": res[0], "detail": res[1]})
+                rejected.append({"shard": label, "line": ln, "case_id": cid, "reason": res[0], "detail": res[1]})
                 st["rejected"] += 1
+                fst["rejected"] += 1
                 st["rej_" + res[0]] += 1
                 continue
-            seen[cid] = i
+            seen[cid] = f"shard {label}"
             accepted.append(rec)
             st["accepted"] += 1
+            fst["accepted"] += 1
 
     shard_dir = s2b.SHARD_DIR
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -162,6 +194,16 @@ def main():
         L.append(f"| {i} {src} | {st['lines'] if i else '-'} | {st['accepted'] if i else '-'} | "
                  f"{st['already_merged'] if i else '-'} | {st['rejected'] if i else '-'} | "
                  f"{done_per[i]:,} / {assigned[i]:,} ({done_per[i] / max(1, assigned[i]):.1%}) |")
+    for i, subs in sorted(subs_of.items()):
+        L += ["", f"Shard {i} sub-shards ({s2b.subs_path(i).as_posix()}, frozen {subs['created_at']}):", "",
+              "| sub | file lines | accepted | already merged | rejected | labelled / assigned |",
+              "|---|---|---|---|---|---|"]
+        for j in range(subs["num_subs"]):
+            fst = file_stats.get(f"{i} sub{j}", Counter())
+            sset = subs["case_set"][j]
+            d = len(sset & labelled)
+            L.append(f"| {i} sub{j} | {fst['lines']} | {fst['accepted']} | {fst['already_merged']} | "
+                     f"{fst['rejected']} | {d:,} / {len(sset):,} ({d / max(1, len(sset)):.1%}) |")
     total_done = len(snapshot) + sum(done_per.values())
     L += ["", f"- all cases labelled: {total_done:,} / {len(input_ids):,} ({total_done / len(input_ids):.1%})"]
     reasons = Counter(r["reason"] for r in rejected)
