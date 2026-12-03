@@ -14,3 +14,6 @@ transformers==5.18.0     # also used by scripts/checks/step3_token_estimate.py
 sentence-transformers==6.1.0
 faiss-cpu==1.15.1
 numpy==2.5.3
+
+# Evaluation (scripts/eval/): figures
+matplotlib==3.11.2
