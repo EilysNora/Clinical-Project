@@ -52,7 +52,9 @@ Sharding (2026-11-29; teammates label with their OWN Google account / API key):
   - shard 0 (owner) writes labels_raw.jsonl / requests_log.jsonl as before; shard i > 0
     writes labels_raw_shard{i}.jsonl, labels_errors_shard{i}.jsonl,
     requests_log_shard{i}.jsonl and run_shard{i}.log (the shard logs do not match
-    QUOTA_LOG_GLOB, so a teammate's attempts never count against the owner's key);
+    QUOTA_LOG_GLOB, so they never count against the owner's per-job labelling budget;
+    since 2026-12-03 they DO count against the project-wide ceiling on the machine where
+    they are, see "Quota on one machine" below);
   - enforced: prompt v2 sha256 (EXPECTED_PROMPT_SHA256), model, batch size 5, N and the
     input case list from shard_config.json; default daily budget 480 attempts per person;
   - once the snapshot exists, a full run without --shard-index / --num-shards is refused
@@ -69,6 +71,14 @@ Sub-shards (2026-12-03; a shard whose owner cannot run it is split among helpers
     requests_log_shard3_sub{j}.jsonl, run_shard3_sub{j}.log; same prompt / model / batch
     enforcement, 480 attempts/day on the helper's own key;
   - once shard{i}_subs.json exists, --shard-index i without --sub-index is refused.
+
+Quota on one machine (2026-12-03): every Gemini run (step 2b any shard / sub-shard, step 3)
+counts ALL of today's request logs on this machine, data/processed/step2/**/requests_log*.jsonl
+and data/processed/step3/**/requests_log*.jsonl (PROJECT_LOG_GLOBS), against the shared
+ceiling rpd - 20 (480). Reason: on 2026-12-03 a sub-shard run on the owner's key spent 346
+attempts in requests_log_shard3_sub0.jsonl, and a later shard-0 run saw "0 attempts today".
+A log copied from another person's key is therefore counted too (conservative). The per-job
+budget (--daily-budget) still counts only the job's own log(s).
 
 Modes:
   full run : python scripts/step2b_llm_labels.py --shard-index 0 --num-shards 5   -> data/processed/step2/v2/
@@ -128,12 +138,14 @@ DAILY_RESERVE = 20             # per-day: project-wide ceiling rpd - 20 attempts
 DAILY_BUDGET = None            # labelling attempts per day; None = rpd - DAILY_RESERVE.
                                # --daily-budget overrides (e.g. 420 on days when step 3 runs)
 QUOTA_TZ = ZoneInfo("America/Los_Angeles")   # daily quota resets at midnight PT
-# All runs use the same API key. The labelling budget counts the labelling logs
-# (full run + pilots, QUOTA_LOG_GLOB); the project-wide ceiling (rpd - reserve)
-# counts these plus the step-3 logs (PROJECT_LOG_GLOBS). The learnt limits are
-# shared in one file.
+# All runs on this machine are assumed to use the same API key. The owner's labelling
+# budget counts the labelling logs (full run + pilots, QUOTA_LOG_GLOB); the project-wide
+# ceiling (rpd - reserve) counts EVERY Gemini request log on this machine (PROJECT_LOG_GLOBS:
+# step 2b owner / shard / sub-shard logs and step 3 logs; Mistral's mistral_requests_log.jsonl
+# does not match). The learnt limits are shared in one file.
 QUOTA_LOG_GLOB = "data/processed/step2/v2/**/requests_log.jsonl"
-PROJECT_LOG_GLOBS = [QUOTA_LOG_GLOB, "data/processed/step3/**/requests_log.jsonl"]
+PROJECT_LOG_GLOBS = ["data/processed/step2/**/requests_log*.jsonl",
+                     "data/processed/step3/**/requests_log*.jsonl"]
 SHARED_LIMITS_PATH = Path("data/processed/step2/v2/rate_limits.json")
 
 # 5xx (e.g. 503 "high demand"): wait 60 s, then 120 s; at most 3 retries per
@@ -314,8 +326,18 @@ def quota_day(ts: dt.datetime) -> str:
 
 def all_request_rows(globs=(QUOTA_LOG_GLOB,)) -> list:
     """Request-log rows of the labelling runs (default) or of every job that
-    shares the API key (globs=PROJECT_LOG_GLOBS)."""
-    return [r for g in globs for p in glob.glob(g, recursive=True) for r in read_jsonl(Path(p))]
+    shares the API key (globs=PROJECT_LOG_GLOBS). A file matched by several globs is
+    read once."""
+    paths = sorted({Path(p).resolve() for g in globs for p in glob.glob(g, recursive=True)})
+    return [r for p in paths for r in read_jsonl(p)]
+
+
+def make_limiter(rpm, rpd, own_rows, budget=None) -> "RateLimiter":
+    """The limiter every Gemini job uses: `own_rows` (the job's own log) count against
+    `budget`; ALL request logs on this machine (PROJECT_LOG_GLOBS) count against the
+    project-wide ceiling rpd - DAILY_RESERVE."""
+    return RateLimiter(rpm, rpd, own_rows, SHARED_LIMITS_PATH, budget=budget,
+                       project_rows=all_request_rows(PROJECT_LOG_GLOBS))
 
 
 def today_rows(rows: list) -> list:
@@ -704,7 +726,7 @@ def main():
             stem = f"shard{i}" + (f"_sub{args.sub_index}" if use_sub else "")
             raw_path, err_path = out_dir / f"labels_raw_{stem}.jsonl", out_dir / f"labels_errors_{stem}.jsonl"
             req_path = out_dir / f"requests_log_{stem}.jsonl"
-            own_logs_only = True          # own key: count only this shard's attempts
+            own_logs_only = True          # per-job budget: this shard's attempts only
             fh = logging.FileHandler(out_dir / f"run_{stem}.log", encoding="utf-8")
             fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
             logging.getLogger().addHandler(fh)
@@ -744,8 +766,7 @@ def main():
     limits_src = "command line" if (args.rpm or args.rpd) else (
         str(SHARED_LIMITS_PATH) if learnt else "defaults")
     own_rows = read_jsonl(req_path) if own_logs_only else all_request_rows()
-    limiter = RateLimiter(rpm, rpd, own_rows, SHARED_LIMITS_PATH, budget=args.daily_budget,
-                          project_rows=own_rows if own_logs_only else all_request_rows(PROJECT_LOG_GLOBS))
+    limiter = make_limiter(rpm, rpd, own_rows, budget=args.daily_budget)   # ceiling: all logs here
 
     cases = load_pilot_cases(Path(args.data_dir)) if args.pilot else pd.read_parquet(
         args.input, columns=["case_id", "article_id", "title", "case_text"])

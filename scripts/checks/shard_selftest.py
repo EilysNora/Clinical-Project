@@ -74,6 +74,9 @@ def main():
     try:
         v2 = Path("data/processed/step2/v2")
         cfg, snap = s2b.load_shard_config()
+        # the copy of labels_raw.jsonl back to the frozen snapshot (the real file grows with merges)
+        keep = [r for r in s2b.read_jsonl(v2 / "labels_raw.jsonl") if r["case_id"] in snap]
+        (v2 / "labels_raw.jsonl").write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
         # refusals
         ok &= check("unsharded full run refused", "sharding is active" in (run_main(["--input", INPUT]) or ""))
         ok &= check("batch size 15 refused", "batch size" in (run_main(
