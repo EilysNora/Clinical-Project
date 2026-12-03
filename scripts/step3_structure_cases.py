@@ -23,6 +23,26 @@ with its sha256 in prompt_<version>.sha256 and in every record):
                 structured_final.jsonl, leakage_pass1.csv / leakage_final.csv. No
                 deterministic cut: a case that still leaks after its one rerun gets
                 leak_unresolved=True (to be excluded from test selection).
+  structure_v3  (2026-12-03, prepared, pilot not run yet) the model no longer decides where an item goes:
+                every item of history_of_present_illness (now a LIST of sentences),
+                past_medical_history, exposures_risk_factors, physical_exam_findings, lab_findings
+                and imaging_findings is {text, phase}, phase in presentation / confirms_final_dx /
+                after_dx (two worked examples in the prompt: malaria smear, TB treatment line;
+                negated lists stay one item). Code routes (route_v3): presentation ->
+                structured_fields (plain strings), confirms_final_dx -> diagnostic_confirmation,
+                after_dx -> course_after_diagnosis; then the checker moves every presentation item
+                with a `leakage` hit verbatim to diagnostic_confirmation (moved_by_checker=True,
+                counted). NO rerun: one call per case. A leak in demographics / chief_complaint
+                cannot be moved -> leak_unresolved. out_dir data/processed/step3/pilot_v3, same 30
+                cases, budget 40, lookup = the full corpus' group_lookup.csv. Files:
+                structured_pass1.jsonl (tagged answers), structured_final.jsonl (routed, with
+                `routing` per item and n_moved_by_checker), leakage_routed.csv (before the checker
+                moves), leakage_final.csv.
+  Checker v4 (2026-12-03, all versions): fixes the pilot-v2 false positives - negated findings
+  ("no typical imaging findings of tuberculosis"), a term that names a vaccine / prophylaxis
+  ("COVID-19 vaccinations", "malaria prevention"), prior episodes of the same disease in ANY
+  field ("six years back", "history of", a calendar year; allowed_clue with clue=prior_episode)
+  and a bare disease name in past_medical_history unless it is a current positive test.
   Case flags in every final record (structure_v2): leak_unresolved, prior_same_disease
   (past_medical_history names a prior episode of the final disease), content_ok
   (chief_complaint non-empty and >= 2 of physical_exam / lab / imaging non-empty).
@@ -97,6 +117,7 @@ import os
 import re
 import sys
 import time
+from enum import Enum
 from pathlib import Path
 from typing import List
 
@@ -116,8 +137,11 @@ DEFAULT_MODELS = {"gemini": MODEL, "mistral": mis.DEFAULT_MODEL}
 REQUEST_LOG = {"gemini": "requests_log.jsonl",              # matched by s2b.PROJECT_LOG_GLOBS
                "mistral": "mistral_requests_log.jsonl"}     # not matched: separate quota
 DEFAULT_PROMPT_VERSION = "structure_v2"
-CHECKER_VERSION = "v3"                     # v2: negative_test / vaccination_context; v3: PMH prior
-                                           # episode = allowed_clue, DF / parasit*, treatment_term
+CHECKER_VERSION = "v4"                     # v2: negative_test / vaccination_context; v3: PMH prior
+                                           # episode = allowed_clue, DF / parasit*, treatment_term;
+                                           # v4 (2026-12-03): pilot-v2 false positives fixed (negated
+                                           # findings, vaccine / prophylaxis names, prior episodes in
+                                           # any field, bare disease name in PMH), clue column
 PROMPT_DIR = Path("data/processed/step3")
 PILOT_GROUPS = ["Tuberculosis", "COVID-19", "Leishmaniasis", "Dengue", "Brucellosis", "Malaria"]
 PER_GROUP = 5
@@ -209,6 +233,41 @@ class StructuredCaseV2(BaseModel):
                                                            "disease or its pathogen, with the result as stated.")
     course_after_diagnosis: List[str] = Field(description="Treatment of the final disease, response, drug toxicity, "
                                                           "follow-up, later results and outcome.")
+
+
+# ---- structure_v3: the model tags every item with its phase; code routes (route_v3)
+class Phase(str, Enum):
+    presentation = "presentation"
+    confirms_final_dx = "confirms_final_dx"
+    after_dx = "after_dx"
+
+
+PHASES = [p.value for p in Phase]
+
+
+class ItemV3(BaseModel):
+    text: str = Field(description="One fact, wording close to the text, names / values / units as written.")
+    phase: Phase = Field(description="presentation, confirms_final_dx or after_dx (definitions in the instructions).")
+
+
+class StructuredFieldsV3(BaseModel):
+    demographics: str = Field(description="Age, sex and, if stated, origin / residence / occupation.")
+    chief_complaint: str = Field(description="Main presenting symptom(s) with duration or time point exactly as stated.")
+    history_of_present_illness: List[ItemV3] = Field(description="The course of the illness as a list of sentences "
+                                                                 "in time order, each with its phase.")
+    past_medical_history: List[ItemV3] = Field(description="Prior conditions with their names, medications, "
+                                                           "surgeries.")
+    exposures_risk_factors: List[ItemV3] = Field(description="Travel, residence, animal / insect / food / water "
+                                                             "exposure, contacts, occupation, immunosuppression.")
+    physical_exam_findings: List[ItemV3] = Field(description="One examination finding per item, values as stated.")
+    lab_findings: List[ItemV3] = Field(description="One laboratory / microbiology / pathology result per item, "
+                                                   "values as stated.")
+    imaging_findings: List[ItemV3] = Field(description="One imaging result per item, as stated.")
+
+
+class StructuredCaseV3(BaseModel):
+    case_id: str
+    structured_fields: StructuredFieldsV3
 
 
 SYSTEM_PROMPT_V1 = """You convert ONE clinical case report into a structured case for a diagnostic
@@ -325,6 +384,73 @@ diseases and all other findings in structured_fields with their names and values
 unchanged. Do not add anything that is not stated in the text.
 """
 
+SYSTEM_PROMPT_V3 = """You convert ONE clinical case report into a structured case for a diagnostic
+reasoning exercise. Return one JSON object following the schema, using the case_id given.
+
+You do not hide or remove anything. You list every fact of the case once, in its field,
+and tag each list item with its PHASE. Program code later decides what a reader sees.
+
+Definitions
+- Final disease: the disease this case report finally diagnoses, together with its
+  causative pathogen.
+- Diagnosis point: the first result in the text that names or confirms the final disease
+  or its pathogen.
+
+Phases (exactly one per item)
+- presentation: known before the diagnosis point. Symptoms, history, exposures, examination
+  findings, and test results that do not name or confirm the final disease: non-specific
+  laboratory values, imaging descriptions, NEGATIVE tests (also negative tests for the final
+  disease), and results for other diseases or co-infections with their names. Treatments
+  that were given and failed before the diagnosis point (for example antibiotics without
+  improvement) are presentation. A prior episode of the same disease before the current
+  illness is presentation.
+- confirms_final_dx: a POSITIVE result that names or confirms the final disease or its
+  pathogen (culture, PCR, serology, smear, antigen test, biopsy or histology), with the
+  result as stated; also a sentence that states the final diagnosis of the current illness.
+- after_dx: after the diagnosis point and about the final disease: its treatment, the
+  response, drug toxicity, follow-up, later test results and the outcome.
+
+Rules
+1. Use only information stated in the text. Do not infer, interpret or add knowledge.
+   If there is no information for a field, return an empty string or an empty list.
+2. List every fact once. Do not drop confirmatory tests, treatments or outcomes: tag them.
+3. history_of_present_illness is a list of sentences in time order, from the first symptom
+   to the outcome. A sentence that crosses the diagnosis point is split in two items.
+4. One finding per item for examination, laboratory and imaging results. Keep a negated
+   list as ONE item: "No history of diabetes mellitus, hypertension, or tuberculosis." is one
+   item; never split it into "hypertension" and "or tuberculosis".
+5. Never mask, shorten or rename anything: keep the names of diseases, organisms, tests and
+   drugs, values and units exactly as written.
+6. Preserve timing and counts: keep time points as time points and durations as durations
+   ("12 days after returning" is not "for 12 days"), keep the number of episodes, and do not
+   move a time stated for one symptom to other symptoms.
+7. demographics and chief_complaint are plain strings describing the patient at presentation;
+   they never contain the final disease or its pathogen.
+
+Worked example A (malaria). Text: "Her hemoglobin was 9.8 g/dL and platelets 62,000/uL. Thin and
+thick blood smears showed Plasmodium falciparum ring forms with 4% parasitemia. Intravenous
+artesunate was started and the parasitemia cleared within 48 hours."
+  lab_findings:
+    {"text": "hemoglobin 9.8 g/dL", "phase": "presentation"}
+    {"text": "platelets 62,000/uL", "phase": "presentation"}
+    {"text": "thin and thick blood smears showed Plasmodium falciparum ring forms with 4% parasitemia",
+     "phase": "confirms_final_dx"}
+    {"text": "parasitemia cleared within 48 hours", "phase": "after_dx"}
+  history_of_present_illness:
+    {"text": "Intravenous artesunate was started.", "phase": "after_dx"}
+
+Worked example B (tuberculosis). Text: "Empirical ceftriaxone for 7 days did not improve the fever.
+Sputum Xpert MTB/RIF detected M. tuberculosis without rifampicin resistance. Isoniazid,
+rifampicin, pyrazinamide and ethambutol were started; two months later the sputum smear was negative."
+  history_of_present_illness:
+    {"text": "Empirical ceftriaxone for 7 days did not improve the fever.", "phase": "presentation"}
+    {"text": "Isoniazid, rifampicin, pyrazinamide and ethambutol were started.", "phase": "after_dx"}
+  lab_findings:
+    {"text": "sputum Xpert MTB/RIF detected M. tuberculosis without rifampicin resistance",
+     "phase": "confirms_final_dx"}
+    {"text": "two months later the sputum smear was negative", "phase": "after_dx"}
+"""
+
 # per prompt version: frozen file, schema, default out_dir / budget and file names
 PROMPTS = {
     "structure_v1": dict(system=SYSTEM_PROMPT_V1, rerun=RERUN_INSTRUCTION_V1, schema=StructuredCase,
@@ -338,7 +464,16 @@ PROMPTS = {
                          files=dict(first="structured_pass1.jsonl", final="structured_final.jsonl",
                                     leak_first="leakage_pass1.csv", leak_final="leakage_final.csv"),
                          labels=("pass1", "final")),
+    # structure_v3 (2026-12-03): per-item phase tags, deterministic routing + checker moves, NO rerun
+    "structure_v3": dict(system=SYSTEM_PROMPT_V3, rerun=None, schema=StructuredCaseV3,
+                         freeze_all=True, out_dir="data/processed/step3/pilot_v3", budget=40,
+                         sample="data/processed/step3/pilot/sample.csv",
+                         lookup="data/processed/step2/v2/full/group_lookup.csv",
+                         files=dict(first="structured_pass1.jsonl", final="structured_final.jsonl",
+                                    leak_first="leakage_routed.csv", leak_final="leakage_final.csv"),
+                         labels=("pass1", "final")),
 }
+DEFAULT_LOOKUP = "data/processed/step2/v2/preview_3303_v6/group_lookup.csv"
 
 
 # =============================================================================
@@ -352,8 +487,9 @@ def frozen_text(version: str) -> str:
     if not p["freeze_all"]:
         return p["system"]
     schema = json.dumps(p["schema"].model_json_schema(), indent=1, sort_keys=True, ensure_ascii=False)
-    return (p["system"] + "\n===== RERUN_INSTRUCTION (appended to the user prompt of reruns) =====\n"
-            + p["rerun"] + "\n===== RESPONSE_SCHEMA (response_schema, JSON) =====\n" + schema + "\n")
+    rerun = ("" if p["rerun"] is None else
+             "\n===== RERUN_INSTRUCTION (appended to the user prompt of reruns) =====\n" + p["rerun"])
+    return p["system"] + rerun + "\n===== RESPONSE_SCHEMA (response_schema, JSON) =====\n" + schema + "\n"
 
 
 def load_frozen_prompt(version: str) -> tuple:
@@ -482,22 +618,96 @@ VACCINE_CUE = re.compile(r"\bvaccin\w*|\bbooster\b|\bimmuni[sz]ation", re.IGNORE
 VACCINE_DX_CUE = re.compile(r"\bPCR\b|\bantigen\b|\bpositiv\w*|\binfect\w*|\bdiagnos\w*|\bconfirm\w*", re.IGNORECASE)
 
 
-def _clause(item: str, start: int, end: int) -> str:
-    """The clause of `item` that contains item[start:end]."""
+def _clause_bounds(item: str, start: int, end: int) -> tuple:
+    """(a, b): bounds of the clause of `item` that contains item[start:end]."""
     cuts = [m for m in CLAUSE_SPLIT.finditer(item)]
     a = max([m.end() for m in cuts if m.end() <= start] or [0])
     b = min([m.start() for m in cuts if m.start() >= end] or [len(item)])
+    return a, b
+
+
+def _clause(item: str, start: int, end: int) -> str:
+    """The clause of `item` that contains item[start:end]."""
+    a, b = _clause_bounds(item, start, end)
     return item[a:b]
+
+
+# checker v4: negated FINDINGS ("no typical imaging findings of tuberculosis", "negative for any
+# features suggestive of gastrointestinal TB"): a negation before the term in its clause, with
+# no strong positive cue between the negation and the term ("suggestive of" / "consistent with"
+# are weak: they are what is negated). "from negative to positive IgG ... brucellosis" stays a leak.
+NEGATED_FINDING_CUE = re.compile(r"\bnegative\s+for\b|\bnegativ\w*|\bno\s+(?:[\w-]+\s+){0,4}?(?:findings?|features?|"
+                                 r"signs?|evidence|suggestion)\b|\bwithout\s+(?:[\w-]+\s+){0,3}?(?:findings?|features?|"
+                                 r"signs?|evidence)\b|\bnot\s+(?:suggestive|consistent|compatible|typical)\b|"
+                                 r"\bruled out\b|\bexcluded\b", re.IGNORECASE)
+STRONG_POSITIVE_CUE = re.compile(r"\bpositiv\w*|\bconfirm\w*|\bgrew\b|\bisolated\b|\bidentified\b|\bdetected\b|"
+                                 r"\breveal\w*|\bshowed\b|\bdemonstrat\w*|\bseroconver\w*", re.IGNORECASE)
+# checker v4: the term NAMES a vaccine or a prophylaxis ("Pfizer-BioNTech COVID-19 vaccinations",
+# "medication for malaria prevention", "malaria chemoprophylaxis", "vaccinated against X"),
+# whatever else the clause says ("serological testing ... confirmed that she did not have immunity")
+PREVENTION_AFTER = re.compile(r"^[\s-]*(?:\(?[\w-]+\)?[\s-]+){0,1}?(?:vaccin\w*|boosters?|immuni[sz]ation\w*|"
+                              r"prophyla\w*|chemoprophyla\w*|prevent\w*)", re.IGNORECASE)
+# ("anti-X" is NOT a prevention cue: anti-Leishmania antibodies = serology, anti-TB therapy = treatment)
+PREVENTION_BEFORE = re.compile(r"(?:vaccinat\w*|vaccines?|immuni[sz]ed|immuni[sz]ation|prophylaxis|"
+                               r"chemoprophylaxis|prevention)\s+(?:against|for|of)\s+(?:[\w-]+\s+){0,2}$",
+                               re.IGNORECASE)
+# checker v4: a prior episode of the same disease is an allowed clue in ANY field when its clause
+# has one of these markers (years ago / back, a calendar year, childhood, "history of", ...).
+# Days / weeks / months "ago" are not enough outside past_medical_history (often the current illness).
+PRIOR_EPISODE_CUE = re.compile(r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|several|"
+                               r"many|a few)\s+years?\s+(?:ago|back|before|earlier|previously|prior)\b|"
+                               r"\b(?:in|since)\s+(?:19|20)\d\d\b|\bchildhood\b|\bas a (?:child|boy|girl)\b|"
+                               r"\bhistory of\b|\bpast history\b|\bprevious(?:ly)?\s+(?:diagnosed|treated|had|"
+                               r"episode|infection)\b|\bprior\s+(?:episode|infection|history)\b", re.IGNORECASE)
+# past_medical_history: markers as before (HISTORY_MARKER) + "years back"; a bare disease name there
+# (e.g. "brucellosis") is a prior condition unless the clause is a current positive test / diagnosis
+PMH_CURRENT_CUE = re.compile(r"\bpositiv\w*|\bconfirm\w*|\bPCR\b|\bsmear\b|\bcultur\w*|\bserolog\w*|"
+                             r"\bcurrent(?:ly)?\b|\bactive\b|\bon admission\b|\bthis admission\b|\bnewly\b",
+                             re.IGNORECASE)
+YEARS_BACK = re.compile(r"\byears?\s+back\b", re.IGNORECASE)
+# ... but never when the clause dates it to the last days / weeks / few months: that is usually the
+# current illness ("DF 22 days before the presentation", "a history of dengue 2 weeks ago")
+RECENT_TIME = re.compile(r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|a few|several|few|a|an)\s+"
+                         r"(?:days?|weeks?|wks?)\b|\b(?:\d|one|two|three|a|a few|few)\s+months?\b|"
+                         r"\b(?:last|past|previous|preceding|recent)\s+(?:days?|weeks?|month)\b|\brecently\b",
+                         re.IGNORECASE)
 
 
 def is_negative_test(item: str, start: int, end: int) -> bool:
     c = _clause(item, start, end)
-    return bool(NEGATION_CUE.search(c)) and not POSITIVE_CUE.search(NEGATION_CUE.sub(" ", c))
+    if bool(NEGATION_CUE.search(c)) and not POSITIVE_CUE.search(NEGATION_CUE.sub(" ", c)):
+        return True
+    # v4: negated finding before the term, no strong positive cue in between
+    rel = start - _clause_bounds(item, start, end)[0]
+    for m in NEGATED_FINDING_CUE.finditer(c, 0, max(0, rel)):
+        if not STRONG_POSITIVE_CUE.search(c[m.end():rel]):
+            return True
+    return False
 
 
 def is_vaccination_context(item: str, start: int, end: int) -> bool:
     c = _clause(item, start, end)
     return bool(VACCINE_CUE.search(c)) and not VACCINE_DX_CUE.search(c)
+
+
+def is_prevention_name(item: str, start: int, end: int) -> bool:
+    """v4: the matched term names a vaccine / prophylaxis ("X vaccine", "X prevention",
+    "vaccinated against X", "anti-X prophylaxis" via PREVENTION_AFTER on the next words)."""
+    nxt = CLAUSE_END.search(item, end)
+    after = item[end:min(nxt.start() if nxt else len(item), end + 40)]
+    before = item[max(0, start - 60):start]
+    return bool(PREVENTION_AFTER.match(after) or PREVENTION_BEFORE.search(before))
+
+
+def is_prior_episode(field: str, item: str, start: int, end: int) -> bool:
+    """v4: prior episode of the same disease (allowed clue, case flag prior_same_disease)."""
+    c = _clause(item, start, end)
+    if RECENT_TIME.search(c):
+        return False
+    if field == "past_medical_history":
+        return bool(HISTORY_MARKER.search(item) or YEARS_BACK.search(item) or PRIOR_EPISODE_CUE.search(c)
+                    or not PMH_CURRENT_CUE.search(c))
+    return bool(PRIOR_EPISODE_CUE.search(c))
 
 
 def is_exposure_clue(item: str, start: int, end: int) -> bool:
@@ -516,33 +726,42 @@ def is_exposure_clue(item: str, start: int, end: int) -> bool:
     return bool(EXPOSURE_CUE_AFTER.match(after))
 
 
+def item_text(x) -> str:
+    """structure_v3 items are {text, phase}; older versions are plain strings."""
+    return (x.get("text") or "") if isinstance(x, dict) else (x or "")
+
+
 def leakage_hits(case_id: str, fields: dict, patterns: list) -> list:
     """One row per (field, item, matched text). hit_class = "leakage", "allowed_clue"
-    (exposure phrase in exposures_risk_factors; prior episode = history marker in
-    past_medical_history), "negative_test", "vaccination_context" (any field) or
-    "treatment_term" (drug list). Only "leakage" counts as a leak."""
+    (clue = "exposure": exposure phrase in exposures_risk_factors; clue = "prior_episode":
+    prior episode of the same disease, any field, v4), "negative_test", "vaccination_context"
+    (vaccine / prophylaxis name or vaccine clause, any field) or "treatment_term" (drug list).
+    Only "leakage" counts as a leak."""
     hits = []
     for f in FIELDS:
         v = fields.get(f)
         items = v if isinstance(v, list) else [v or ""]
-        for item in items:
+        for item in map(item_text, items):
             for label, rx in patterns:
                 for m in rx.finditer(item or ""):
                     a, b = max(0, m.start() - 60), m.end() + 60
+                    clue = ""
                     if label.startswith(TREAT_PREFIX):
                         cls = "treatment_term"
                     elif f == "exposures_risk_factors" and is_exposure_clue(item, m.start(), m.end()):
-                        cls = "allowed_clue"
+                        cls, clue = "allowed_clue", "exposure"
+                    elif is_prevention_name(item, m.start(), m.end()):
+                        cls = "vaccination_context"     # v4: the term names a vaccine / prophylaxis
                     elif is_negative_test(item, m.start(), m.end()):
                         cls = "negative_test"
                     elif is_vaccination_context(item, m.start(), m.end()):
                         cls = "vaccination_context"
-                    elif f == "past_medical_history" and HISTORY_MARKER.search(item):
-                        cls = "allowed_clue"          # prior episode of the same disease (checker v3)
+                    elif is_prior_episode(f, item, m.start(), m.end()):
+                        cls, clue = "allowed_clue", "prior_episode"     # v4: any field
                     else:
                         cls = "leakage"
                     hits.append({"case_id": case_id, "field": f, "term": label, "matched": m.group(0),
-                                 "hit_class": cls, "snippet": item[a:b], "item": item})
+                                 "hit_class": cls, "clue": clue, "snippet": item[a:b], "item": item})
     # several patterns can match the same word
     return pd.DataFrame(hits).drop_duplicates(["case_id", "field", "matched", "snippet"]).to_dict("records") \
         if hits else []
@@ -552,19 +771,76 @@ CONTENT_FIELDS = ("physical_exam_findings", "lab_findings", "imaging_findings")
 
 
 def case_flags(fields: dict, hits: list) -> dict:
-    """prior_same_disease: past_medical_history names a prior episode of the final disease
-    (allowed_clue there); content_ok: chief_complaint non-empty and >= 2 of the exam / lab /
+    """prior_same_disease: a prior episode of the final disease is named (allowed_clue with
+    clue=prior_episode, any field, checker v4; older hit rows: allowed_clue in
+    past_medical_history); content_ok: chief_complaint non-empty and >= 2 of the exam / lab /
     imaging lists non-empty (minimum content for a diagnostic exercise)."""
-    return {"prior_same_disease": any(h["hit_class"] == "allowed_clue" and h["field"] == "past_medical_history"
-                                      for h in hits),
+    return {"prior_same_disease": any(h["hit_class"] == "allowed_clue" and (h.get("clue") == "prior_episode" or (
+                                          not h.get("clue") and h["field"] == "past_medical_history")) for h in hits),
             "content_ok": bool((fields.get("chief_complaint") or "").strip())
                           and sum(bool(fields.get(f)) for f in CONTENT_FIELDS) >= 2}
+
+
+# ---------------------------------------------------------------- structure_v3 routing (no API)
+LIST_FIELDS = FIELDS[2:]
+ROUTE_TO = {"presentation": "structured_fields", "confirms_final_dx": "diagnostic_confirmation",
+            "after_dx": "course_after_diagnosis"}
+
+
+def route_v3(rec: dict, patterns: list) -> tuple:
+    """Deterministic routing of a structure_v3 answer (no rerun):
+      presentation      -> structured_fields (plain strings; HPI = list of sentences)
+      confirms_final_dx -> diagnostic_confirmation
+      after_dx          -> course_after_diagnosis
+    then the checker: a presentation item with a `leakage` hit is moved verbatim to
+    diagnostic_confirmation (moved_by_checker=True). demographics / chief_complaint are strings
+    and cannot be moved: a leak there stays and makes the case leak_unresolved.
+    An item without a valid phase counts as presentation (so the checker still sees it).
+    Returns (final record without flags, presentation fields BEFORE the checker moves)."""
+    cid = rec["case_id"]
+    sf = rec.get("structured_fields") or {}
+    out = {"demographics": item_text(sf.get("demographics")).strip(),
+           "chief_complaint": item_text(sf.get("chief_complaint")).strip()}
+    before = dict(out)
+    dx, course, routing = [], [], []
+    for f in LIST_FIELDS:
+        keep, pres = [], []
+        for it in sf.get(f) or []:
+            text = item_text(it).strip()
+            if not text:
+                continue
+            phase = it.get("phase") if isinstance(it, dict) else None
+            row = {"field": f, "text": text, "phase": phase if phase in PHASES else f"invalid:{phase}",
+                   "moved_by_checker": False}
+            phase = phase if phase in PHASES else "presentation"
+            if phase == "presentation":
+                pres.append(text)
+                leaks = sorted({h["matched"] for h in leakage_hits(cid, {f: [text]}, patterns)
+                                if h["hit_class"] == "leakage"})
+                if leaks:
+                    dx.append(text)
+                    row.update(routed_to="diagnostic_confirmation", moved_by_checker=True, leak_terms=leaks)
+                else:
+                    keep.append(text)
+                    row["routed_to"] = "structured_fields"
+            else:
+                (dx if phase == "confirms_final_dx" else course).append(text)
+                row["routed_to"] = ROUTE_TO[phase]
+            routing.append(row)
+        out[f] = keep
+        before[f] = pres
+    phases = pd.Series([r["phase"] for r in routing], dtype=object).value_counts().to_dict()
+    final = {k: v for k, v in rec.items() if k not in ("structured_fields",)}
+    final.update(structured_fields=out, diagnostic_confirmation=dx, course_after_diagnosis=course,
+                 routing=routing, phase_counts={k: int(v) for k, v in phases.items()},
+                 n_moved_by_checker=sum(r["moved_by_checker"] for r in routing))
+    return final, before
 
 
 # ---------------------------------------------------------------- Structured Case v2.1 (v1 only)
 SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
 MOVE_ITEM_FIELDS = ("lab_findings", "imaging_findings")
-HIT_COLS = ["case_id", "field", "hit_class", "term", "matched", "snippet", "item"]
+HIT_COLS = ["case_id", "field", "hit_class", "clue", "term", "matched", "snippet", "item"]
 
 
 def make_v2_1_record(rec: dict, patterns: list) -> tuple:
@@ -668,7 +944,7 @@ def main():
     ap.add_argument("--provider", default=DEFAULT_PROVIDER, choices=sorted(DEFAULT_MODELS))
     ap.add_argument("--model", default=None, help="default: gemini-3.5-flash-lite / mistral-medium-2604")
     ap.add_argument("--groups", default="data/processed/step2/v2/preview_3303_v6/case_groups.parquet")
-    ap.add_argument("--lookup", default="data/processed/step2/v2/preview_3303_v6/group_lookup.csv")
+    ap.add_argument("--lookup", default=None, help=f"default: per prompt version, else {DEFAULT_LOOKUP}")
     ap.add_argument("--cases", default="data/processed/step2/keyword_filtered.parquet")
     ap.add_argument("--out_dir", default=None, help="default: per prompt version (see PROMPTS)")
     ap.add_argument("--sample", default=None,
@@ -758,7 +1034,7 @@ def main():
         sample["pathogen"] = [labels[c].get("pathogen") for c in sample["case_id"]]
         sample[["case_id", "canonical_group", "disease_specific", "pathogen", "has_other_infection",
                 "other_infections_llm", "rules_version"]].to_csv(sample_path, index=False, encoding="utf-8-sig")
-    lookup = pd.read_csv(args.lookup)
+    lookup = pd.read_csv(args.lookup or cfg.get("lookup") or DEFAULT_LOOKUP)
     patterns = {r["case_id"]: leak_terms(r, lookup) for r in sample.to_dict("records")}
     log.info("Sample: %d cases (%s), %s, has_other_infection %d | prompt %s sha256 %s | checker %s | out %s | budget %d",
              len(sample), sample_src, dict(sample["canonical_group"].value_counts()),
@@ -793,9 +1069,8 @@ def main():
         learnt = json.loads(s2b.SHARED_LIMITS_PATH.read_text()) if s2b.SHARED_LIMITS_PATH.exists() else {}
         used_before_today = sum(r.get("attempts", 1) for r in own_rows) - sum(
             r.get("attempts", 1) for r in s2b.today_rows(own_rows))
-        limiter = s2b.RateLimiter(learnt.get("rpm") or s2b.DEFAULT_RPM, learnt.get("rpd") or s2b.DEFAULT_RPD,
-                                  own_rows, s2b.SHARED_LIMITS_PATH, budget=max(0, budget - used_before_today),
-                                  project_rows=s2b.all_request_rows(s2b.PROJECT_LOG_GLOBS))
+        limiter = s2b.make_limiter(learnt.get("rpm") or s2b.DEFAULT_RPM, learnt.get("rpd") or s2b.DEFAULT_RPD,
+                                   own_rows, budget=max(0, budget - used_before_today))   # ceiling: all logs
         log.info("Budget: step 3 %d attempts in total (used: %d) | all jobs today %d / ceiling %s",
                  budget, used_before_today + limiter.count_today, limiter.project_today, limiter.project_ceiling())
     else:                                         # own limits; never counted against Gemini
@@ -880,13 +1155,20 @@ def main():
         time.sleep(args.sleep)
 
     # ---- leakage check pass 1 + phase 2: rerun leakage cases once --------------------
+    # structure_v3: no rerun; route_v3 = phase routing + checker moves; "first" leakage file =
+    # presentation items after routing, BEFORE the checker moves
+    v3 = cfg["rerun"] is None
     p1 = {r["case_id"]: r for r in s2b.read_jsonl(first_path)}
-    all1 = [h for c, r in p1.items() for h in leakage_hits(c, r.get("structured_fields", {}), patterns[c])]
+    if v3:
+        routed = {c: route_v3(r, patterns[c]) for c, r in p1.items()}
+        all1 = [h for c, (_, before) in routed.items() for h in leakage_hits(c, before, patterns[c])]
+    else:
+        all1 = [h for c, r in p1.items() for h in leakage_hits(c, r.get("structured_fields", {}), patterns[c])]
     pd.DataFrame(all1, columns=HIT_COLS).to_csv(out / cfg["files"]["leak_first"], index=False, encoding="utf-8-sig")
     hits1 = [h for h in all1 if h["hit_class"] == "leakage"]        # only real leakage triggers a rerun
     leak_cases = sorted({h["case_id"] for h in hits1})
-    reran = {r["case_id"]: r for r in s2b.read_jsonl(rr_path)}
-    if not stopped:
+    reran = {} if v3 else {r["case_id"]: r for r in s2b.read_jsonl(rr_path)}
+    if not stopped and not v3:
         for cid in leak_cases:
             if cid in reran:
                 continue
@@ -906,11 +1188,11 @@ def main():
         client.close()
 
     # ---- final structured case + leakage check + case flags -----------------------------
-    final = {c: reran.get(c, r) for c, r in p1.items()}
+    final = {c: fin for c, (fin, _) in routed.items()} if v3 else {c: reran.get(c, r) for c, r in p1.items()}
     all2 = [h for c, r in final.items() for h in leakage_hits(c, r.get("structured_fields", {}), patterns[c])]
     pd.DataFrame(all2, columns=HIT_COLS).to_csv(out / cfg["files"]["leak_final"], index=False, encoding="utf-8-sig")
     hits2 = [h for h in all2 if h["hit_class"] == "leakage"]
-    pending_rerun = [c for c in leak_cases if c not in reran]          # budget / error: rerun still owed
+    pending_rerun = [] if v3 else [c for c in leak_cases if c not in reran]   # budget / error: rerun owed
     flags = {}
     with open(final_path, "w", encoding="utf-8") as f:
         for c in sample["case_id"]:
@@ -986,6 +1268,19 @@ def main():
         lines += [f"- Case flags ({lab2}): leak_unresolved {n('leak_unresolved')}, prior_same_disease "
                   f"{n('prior_same_disease')}, content_ok {n('content_ok')}/{len(flags)}"]
         lines += [f"  - leak_unresolved: {c}" for c, v in flags.items() if v["leak_unresolved"]]
+    if v3:
+        rt = pd.DataFrame([{**r, "case_id": c} for c, fin in final.items() for r in fin["routing"]])
+        moved = rt[rt["moved_by_checker"]] if len(rt) else rt
+        no_dx = [c for c, fin in final.items() if not fin["diagnostic_confirmation"]]
+        lines += [f"- Phase tags (items): " + ", ".join(f"{k} {v}" for k, v in rt["phase"].value_counts().items()),
+                  f"- Routing: structured_fields {int((rt['routed_to'] == 'structured_fields').sum())}, "
+                  f"diagnostic_confirmation {int((rt['routed_to'] == 'diagnostic_confirmation').sum())}, "
+                  f"course_after_diagnosis {int((rt['routed_to'] == 'course_after_diagnosis').sum())} items",
+                  f"- **moved_by_checker: {len(moved)} items in {moved['case_id'].nunique() if len(moved) else 0} "
+                  f"cases** (" + ", ".join(f"{k} {v}" for k, v in moved["field"].value_counts().items()) + ")",
+                  f"- Empty diagnostic_confirmation: {len(no_dx)} cases" + (f" ({', '.join(no_dx)})" if no_dx else "")]
+        lines += [f"  - moved {r.case_id} ({r.field}): \"{r.text[:160]}\" [{', '.join(r.leak_terms)}]"
+                  for r in moved.itertuples()]
         lines += [f"  - content_ok = False: {c}" for c, v in flags.items() if not v["content_ok"]]
     lines += ["", f"| field | leakage {lab1} | leakage {lab2} | allowed_clue {lab1} | allowed_clue {lab2} | "
                   f"treatment_term {lab2} |", "|---|---|---|---|---|---|"]

@@ -1,0 +1,188 @@
+You convert ONE clinical case report into a structured case for a diagnostic
+reasoning exercise. Return one JSON object following the schema, using the case_id given.
+
+You do not hide or remove anything. You list every fact of the case once, in its field,
+and tag each list item with its PHASE. Program code later decides what a reader sees.
+
+Definitions
+- Final disease: the disease this case report finally diagnoses, together with its
+  causative pathogen.
+- Diagnosis point: the first result in the text that names or confirms the final disease
+  or its pathogen.
+
+Phases (exactly one per item)
+- presentation: known before the diagnosis point. Symptoms, history, exposures, examination
+  findings, and test results that do not name or confirm the final disease: non-specific
+  laboratory values, imaging descriptions, NEGATIVE tests (also negative tests for the final
+  disease), and results for other diseases or co-infections with their names. Treatments
+  that were given and failed before the diagnosis point (for example antibiotics without
+  improvement) are presentation. A prior episode of the same disease before the current
+  illness is presentation.
+- confirms_final_dx: a POSITIVE result that names or confirms the final disease or its
+  pathogen (culture, PCR, serology, smear, antigen test, biopsy or histology), with the
+  result as stated; also a sentence that states the final diagnosis of the current illness.
+- after_dx: after the diagnosis point and about the final disease: its treatment, the
+  response, drug toxicity, follow-up, later test results and the outcome.
+
+Rules
+1. Use only information stated in the text. Do not infer, interpret or add knowledge.
+   If there is no information for a field, return an empty string or an empty list.
+2. List every fact once. Do not drop confirmatory tests, treatments or outcomes: tag them.
+3. history_of_present_illness is a list of sentences in time order, from the first symptom
+   to the outcome. A sentence that crosses the diagnosis point is split in two items.
+4. One finding per item for examination, laboratory and imaging results. Keep a negated
+   list as ONE item: "No history of diabetes mellitus, hypertension, or tuberculosis." is one
+   item; never split it into "hypertension" and "or tuberculosis".
+5. Never mask, shorten or rename anything: keep the names of diseases, organisms, tests and
+   drugs, values and units exactly as written.
+6. Preserve timing and counts: keep time points as time points and durations as durations
+   ("12 days after returning" is not "for 12 days"), keep the number of episodes, and do not
+   move a time stated for one symptom to other symptoms.
+7. demographics and chief_complaint are plain strings describing the patient at presentation;
+   they never contain the final disease or its pathogen.
+
+Worked example A (malaria). Text: "Her hemoglobin was 9.8 g/dL and platelets 62,000/uL. Thin and
+thick blood smears showed Plasmodium falciparum ring forms with 4% parasitemia. Intravenous
+artesunate was started and the parasitemia cleared within 48 hours."
+  lab_findings:
+    {"text": "hemoglobin 9.8 g/dL", "phase": "presentation"}
+    {"text": "platelets 62,000/uL", "phase": "presentation"}
+    {"text": "thin and thick blood smears showed Plasmodium falciparum ring forms with 4% parasitemia",
+     "phase": "confirms_final_dx"}
+    {"text": "parasitemia cleared within 48 hours", "phase": "after_dx"}
+  history_of_present_illness:
+    {"text": "Intravenous artesunate was started.", "phase": "after_dx"}
+
+Worked example B (tuberculosis). Text: "Empirical ceftriaxone for 7 days did not improve the fever.
+Sputum Xpert MTB/RIF detected M. tuberculosis without rifampicin resistance. Isoniazid,
+rifampicin, pyrazinamide and ethambutol were started; two months later the sputum smear was negative."
+  history_of_present_illness:
+    {"text": "Empirical ceftriaxone for 7 days did not improve the fever.", "phase": "presentation"}
+    {"text": "Isoniazid, rifampicin, pyrazinamide and ethambutol were started.", "phase": "after_dx"}
+  lab_findings:
+    {"text": "sputum Xpert MTB/RIF detected M. tuberculosis without rifampicin resistance",
+     "phase": "confirms_final_dx"}
+    {"text": "two months later the sputum smear was negative", "phase": "after_dx"}
+
+===== RESPONSE_SCHEMA (response_schema, JSON) =====
+{
+ "$defs": {
+  "ItemV3": {
+   "properties": {
+    "phase": {
+     "$ref": "#/$defs/Phase",
+     "description": "presentation, confirms_final_dx or after_dx (definitions in the instructions)."
+    },
+    "text": {
+     "description": "One fact, wording close to the text, names / values / units as written.",
+     "title": "Text",
+     "type": "string"
+    }
+   },
+   "required": [
+    "text",
+    "phase"
+   ],
+   "title": "ItemV3",
+   "type": "object"
+  },
+  "Phase": {
+   "enum": [
+    "presentation",
+    "confirms_final_dx",
+    "after_dx"
+   ],
+   "title": "Phase",
+   "type": "string"
+  },
+  "StructuredFieldsV3": {
+   "properties": {
+    "chief_complaint": {
+     "description": "Main presenting symptom(s) with duration or time point exactly as stated.",
+     "title": "Chief Complaint",
+     "type": "string"
+    },
+    "demographics": {
+     "description": "Age, sex and, if stated, origin / residence / occupation.",
+     "title": "Demographics",
+     "type": "string"
+    },
+    "exposures_risk_factors": {
+     "description": "Travel, residence, animal / insect / food / water exposure, contacts, occupation, immunosuppression.",
+     "items": {
+      "$ref": "#/$defs/ItemV3"
+     },
+     "title": "Exposures Risk Factors",
+     "type": "array"
+    },
+    "history_of_present_illness": {
+     "description": "The course of the illness as a list of sentences in time order, each with its phase.",
+     "items": {
+      "$ref": "#/$defs/ItemV3"
+     },
+     "title": "History Of Present Illness",
+     "type": "array"
+    },
+    "imaging_findings": {
+     "description": "One imaging result per item, as stated.",
+     "items": {
+      "$ref": "#/$defs/ItemV3"
+     },
+     "title": "Imaging Findings",
+     "type": "array"
+    },
+    "lab_findings": {
+     "description": "One laboratory / microbiology / pathology result per item, values as stated.",
+     "items": {
+      "$ref": "#/$defs/ItemV3"
+     },
+     "title": "Lab Findings",
+     "type": "array"
+    },
+    "past_medical_history": {
+     "description": "Prior conditions with their names, medications, surgeries.",
+     "items": {
+      "$ref": "#/$defs/ItemV3"
+     },
+     "title": "Past Medical History",
+     "type": "array"
+    },
+    "physical_exam_findings": {
+     "description": "One examination finding per item, values as stated.",
+     "items": {
+      "$ref": "#/$defs/ItemV3"
+     },
+     "title": "Physical Exam Findings",
+     "type": "array"
+    }
+   },
+   "required": [
+    "demographics",
+    "chief_complaint",
+    "history_of_present_illness",
+    "past_medical_history",
+    "exposures_risk_factors",
+    "physical_exam_findings",
+    "lab_findings",
+    "imaging_findings"
+   ],
+   "title": "StructuredFieldsV3",
+   "type": "object"
+  }
+ },
+ "properties": {
+  "case_id": {
+   "title": "Case Id",
+   "type": "string"
+  },
+  "structured_fields": {
+   "$ref": "#/$defs/StructuredFieldsV3"
+  }
+ },
+ "required": [
+  "case_id",
+  "structured_fields"
+ ],
+ "title": "StructuredCaseV3",
+ "type": "object"
+}
