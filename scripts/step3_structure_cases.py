@@ -102,6 +102,17 @@ Provider (--provider, 2026-11-29): mistral (default; scripts/step3_mistral.py, m
   are recorded in every record and log row; the frozen prompt (and its sha256) is the
   same for both providers. Key: MISTRAL_API_KEY / GEMINI_API_KEY in .env.
 
+Bulk structuring (task T10, 2026-12-05; section BULK STRUCTURING): the frozen candidate list
+  (structure_candidates.csv, 2,573 cases) is split into N shards by sha1(case_id) % N; everyone runs
+  their shard on Gemini with their own key (480 attempts/day, shared ceiling on one machine); the prompt
+  is chosen once after the pilot (structure_v3, or the fallback structure_v2 + checker routing; no
+  rerun in either) and enforced with its sha256; routing + checker run at merge time
+  (scripts/merge_structured_shards.py), so they need no API calls.
+  owner, once : python scripts/step3_structure_cases.py --freeze-bulk 4
+  owner, after the pilot: python scripts/step3_structure_cases.py --set-bulk-prompt structure_v3   (or structure_v2)
+  everyone    : python scripts/step3_structure_cases.py --shard-index <i> --num-shards 4 [--limit 5] [--dry_run]
+                -> data/processed/step3/bulk/structured_pass1_shard<i>.jsonl
+
   python scripts/step3_structure_cases.py --dry_run   # prompt freeze + sample + checks, no API
   python scripts/step3_structure_cases.py             # structure_v2 run, Mistral (resumable)
   python scripts/step3_structure_cases.py --provider gemini   # structure_v2 run on Gemini
@@ -938,10 +949,292 @@ def build_v2_1(out: Path, sample: pd.DataFrame, patterns: dict):
 
 
 # =============================================================================
+# =============================================================================
+# BULK STRUCTURING (task T10, 2026-12-05): sharded like step 2b, Gemini only, no rerun
+# =============================================================================
+# 1. owner, once, no API:   --freeze-bulk N        -> bulk/shards/shard_config.json (frozen candidate list)
+# 2. owner, after the pilot: --set-bulk-prompt V   -> the winning prompt, frozen in the same file (once)
+#      structure_v3  phase tags; route_v3 (phase routing + checker moves)
+#      structure_v2  fallback: v2 fields; route_v2_checker (checker moves, HPI split into sentences)
+#    neither version reruns: one call per case.
+# 3. everyone: --shard-index i --num-shards N [--limit n] [--dry_run]
+#      -> bulk/structured_pass1_shard<i>.jsonl (raw answers), errors_shard<i>.jsonl,
+#         requests_log_shard<i>.jsonl (counted by the shared 480/day ceiling), run_shard<i>.log
+# 4. owner: scripts/merge_structured_shards.py -> checks, merged structured_pass1.jsonl, then the
+#    routing + checker (no API, re-done in full on every merge) -> structured_final.jsonl
+BULK_DIR = Path("data/processed/step3/bulk")
+BULK_SHARD_DIR = BULK_DIR / "shards"
+BULK_CONFIG_PATH = BULK_SHARD_DIR / "shard_config.json"
+BULK_CANDIDATES = "data/processed/step3/structure_candidates.csv"
+BULK_PROMPTS = {"structure_v3": "route_v3: phase routing + checker moves, no rerun",
+                "structure_v2": "route_v2_checker: v2 fields + checker moves (HPI split into sentences), no rerun"}
+BULK_DAILY_BUDGET = 480        # attempts per quota day per person (own key); all logs on a machine <= rpd - 20
+BULK_RPD_DEFAULT = 500         # if rate_limits.json is missing, assume the free-tier 500 -> ceiling 480
+BULK_PROGRESS_EVERY = 25
+
+
+def bulk_order(cand: pd.DataFrame) -> list:
+    """Candidate case_ids in processing order: selected groups before reserve, then pick_order (round
+    robin over the groups, so a partial run is balanced), then file order."""
+    c = cand.reset_index(drop=True).assign(_status=lambda d: (d["group_status"] != "selected").astype(int),
+                                           _row=lambda d: range(len(d)))
+    return c.sort_values(["_status", "pick_order", "_row"], kind="stable")["case_id"].tolist()
+
+
+def texts_sha256(texts: pd.Series, ids) -> str:
+    h = hashlib.sha256()
+    for c in sorted(ids):
+        h.update(f"{c}\t{texts[c]}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def read_candidates(path) -> pd.DataFrame:
+    cand = pd.read_csv(path)
+    if cand["case_id"].duplicated().any():
+        sys.exit(f"{path}: duplicate case_ids")
+    return cand
+
+
+def freeze_bulk(num_shards: int, candidates_path: str, cases_path: str):
+    """Once, no API: freeze the candidate list and N into bulk/shards/shard_config.json."""
+    if BULK_CONFIG_PATH.exists():
+        sys.exit(f"{BULK_CONFIG_PATH} already exists; the bulk shards are frozen once and never changed")
+    if num_shards < 1:
+        sys.exit("--freeze-bulk N needs N >= 1")
+    cand = read_candidates(candidates_path)
+    texts = pd.read_parquet(cases_path, columns=["case_id", "case_text"]).set_index("case_id")["case_text"]
+    missing = sorted(set(cand["case_id"]) - set(texts.index))
+    if missing:
+        sys.exit(f"{len(missing)} candidates have no text in {cases_path}: {missing[:5]}")
+    ids = cand["case_id"].tolist()
+    sizes = pd.Series([s2b.shard_of(c, num_shards) for c in ids]).value_counts().sort_index()
+    by_status = cand.assign(shard=[s2b.shard_of(c, num_shards) for c in ids]).groupby(
+        ["shard", "group_status"]).size().unstack(fill_value=0)
+    cfg = {"task": "T10 step-3 bulk structuring", "num_shards": num_shards,
+           "assignment": "sha1(case_id) % num_shards over the frozen candidate list",
+           "candidates_file": str(candidates_path).replace("\\", "/"), "candidates_n": len(ids),
+           "candidates_sha256": s2b.ids_sha256(ids),
+           "order": "selected before reserve, then pick_order (round robin over groups), then file order",
+           "cases_file": str(cases_path).replace("\\", "/"), "texts_sha256": texts_sha256(texts, ids),
+           "provider": "gemini", "model": MODEL, "daily_budget_default": BULK_DAILY_BUDGET,
+           "shard_sizes": {str(k): int(v) for k, v in sizes.items()},
+           "shard_sizes_by_status": {str(k): {s: int(v) for s, v in r.items()} for k, r in by_status.iterrows()},
+           "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+           "prompt_version": None, "prompt_sha256": None, "routing": None, "prompt_set_at": None}
+    BULK_SHARD_DIR.mkdir(parents=True, exist_ok=True)
+    BULK_CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    log.info("Froze %d candidates into %d shards %s -> %s (prompt not chosen yet: --set-bulk-prompt after the pilot)",
+             len(ids), num_shards, cfg["shard_sizes"], BULK_CONFIG_PATH)
+
+
+def set_bulk_prompt(version: str):
+    """Once, no API: record the winning prompt (frozen file + sha256) in shard_config.json."""
+    cfg = load_bulk_config(require_prompt=False)
+    if cfg["prompt_version"] is not None:
+        sys.exit(f"the bulk prompt is already set ({cfg['prompt_version']}, {cfg['prompt_set_at']}); it is frozen")
+    if version not in BULK_PROMPTS:
+        sys.exit(f"--set-bulk-prompt must be one of {sorted(BULK_PROMPTS)}")
+    _, sha = load_frozen_prompt(version)
+    cfg.update(prompt_version=version, prompt_sha256=sha, routing=BULK_PROMPTS[version],
+               prompt_set_at=dt.datetime.now().isoformat(timespec="seconds"))
+    BULK_CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    log.info("Bulk prompt set: %s (sha256 %s), %s -> %s. Send this file to the teammates now.",
+             version, sha[:16], BULK_PROMPTS[version], BULK_CONFIG_PATH)
+
+
+def load_bulk_config(require_prompt=True) -> dict:
+    if not BULK_CONFIG_PATH.exists():
+        sys.exit(f"{BULK_CONFIG_PATH} missing: the owner freezes it (--freeze-bulk N) and sends it")
+    cfg = json.loads(BULK_CONFIG_PATH.read_text(encoding="utf-8"))
+    if require_prompt and cfg.get("prompt_version") is None:
+        sys.exit(f"{BULK_CONFIG_PATH}: the prompt is not chosen yet (owner: --set-bulk-prompt after the pilot); "
+                 "get the updated file from the owner")
+    if cfg.get("prompt_version") is not None and cfg["prompt_version"] not in BULK_PROMPTS:
+        sys.exit(f"{BULK_CONFIG_PATH}: unknown prompt_version {cfg['prompt_version']}")
+    return cfg
+
+
+def bulk_shard_files(i: int) -> dict:
+    return {"pass1": BULK_DIR / f"structured_pass1_shard{i}.jsonl", "errors": BULK_DIR / f"errors_shard{i}.jsonl",
+            "requests": BULK_DIR / f"requests_log_shard{i}.jsonl", "log": BULK_DIR / f"run_shard{i}.log"}
+
+
+def bulk_assigned(cfg: dict, candidates_path, cases_path, shard_index: int) -> tuple:
+    """(this shard's case_ids in processing order, texts). Exits if the inputs are not the frozen ones."""
+    cand = read_candidates(candidates_path)
+    if s2b.ids_sha256(cand["case_id"]) != cfg["candidates_sha256"]:
+        sys.exit(f"{candidates_path} is not the frozen candidate list ({len(cand)} cases, expected "
+                 f"{cfg['candidates_n']}); get structure_candidates.csv from the owner")
+    texts = pd.read_parquet(cases_path, columns=["case_id", "case_text"]).set_index("case_id")["case_text"]
+    if not set(cand["case_id"]) <= set(texts.index) or texts_sha256(texts, cand["case_id"]) != cfg["texts_sha256"]:
+        sys.exit(f"{cases_path}: the case texts differ from the frozen ones; get keyword_filtered.parquet from the owner")
+    mine = [c for c in bulk_order(cand) if s2b.shard_of(c, cfg["num_shards"]) == shard_index]
+    return mine, texts
+
+
+def route_v2_checker(rec: dict, patterns: list) -> tuple:
+    """Fallback routing of a structure_v2 answer (no rerun), same output shape as route_v3:
+    history_of_present_illness is split into sentences (SENTENCE_SPLIT) and becomes a list; every item
+    of the six list fields is checked and an item with a `leakage` hit is moved verbatim to
+    diagnostic_confirmation (moved_by_checker=True); the model's own diagnostic_confirmation /
+    course_after_diagnosis are kept (first). demographics / chief_complaint cannot be moved: a leak
+    there makes the case leak_unresolved. Returns (final record without flags, fields before the moves)."""
+    cid = rec["case_id"]
+    sf = rec.get("structured_fields") or {}
+    out = {"demographics": item_text(sf.get("demographics")).strip(),
+           "chief_complaint": item_text(sf.get("chief_complaint")).strip()}
+    before = dict(out)
+    dx = [x for x in rec.get("diagnostic_confirmation") or [] if str(x).strip()]
+    course = [x for x in rec.get("course_after_diagnosis") or [] if str(x).strip()]
+    routing = [{"field": "diagnostic_confirmation", "text": x, "phase": "model:diagnostic_confirmation",
+                "routed_to": "diagnostic_confirmation", "moved_by_checker": False} for x in dx]
+    routing += [{"field": "course_after_diagnosis", "text": x, "phase": "model:course_after_diagnosis",
+                 "routed_to": "course_after_diagnosis", "moved_by_checker": False} for x in course]
+    for f in LIST_FIELDS:
+        v = sf.get(f)
+        if isinstance(v, str):
+            items = [s.strip() for s in SENTENCE_SPLIT.split(v) if s.strip()]
+        else:
+            items = [item_text(x).strip() for x in v or [] if item_text(x).strip()]
+        keep = []
+        for text in items:
+            row = {"field": f, "text": text, "phase": "model:structured_fields", "moved_by_checker": False}
+            leaks = sorted({h["matched"] for h in leakage_hits(cid, {f: [text]}, patterns) if h["hit_class"] == "leakage"})
+            if leaks:
+                dx.append(text)
+                row.update(routed_to="diagnostic_confirmation", moved_by_checker=True, leak_terms=leaks)
+            else:
+                keep.append(text)
+                row["routed_to"] = "structured_fields"
+            routing.append(row)
+        out[f] = keep
+        before[f] = items
+    final = {k: v for k, v in rec.items() if k not in ("structured_fields", "diagnostic_confirmation",
+                                                        "course_after_diagnosis")}
+    final.update(structured_fields=out, diagnostic_confirmation=dx, course_after_diagnosis=course, routing=routing,
+                 n_moved_by_checker=sum(r["moved_by_checker"] for r in routing))
+    return final, before
+
+
+def route_bulk(rec: dict, patterns: list, version: str) -> tuple:
+    return route_v3(rec, patterns) if version == "structure_v3" else route_v2_checker(rec, patterns)
+
+
+def run_bulk(args):
+    """One shard of the bulk structuring (Gemini, frozen prompt from shard_config.json, no rerun)."""
+    cfg = load_bulk_config()
+    n, i = cfg["num_shards"], args.shard_index
+    if args.shard_index is None or args.num_shards is None:
+        sys.exit("give both --shard-index and --num-shards")
+    if args.num_shards != n or not 0 <= i < n:
+        sys.exit(f"--num-shards must be {n} and 0 <= --shard-index < {n}")
+    version = cfg["prompt_version"]
+    bad = [f"--{k} {v}" for k, v in (("prompt_version", args.prompt_version), ("provider", args.provider),
+                                     ("model", args.model)) if v is not None and v != cfg[k]]
+    if bad or MODEL != cfg["model"]:
+        sys.exit(f"bulk runs use prompt {version}, provider {cfg['provider']}, model {cfg['model']} only "
+                 f"(shard_config.json); refused: {', '.join(bad) or 'model ' + MODEL}")
+    if args.incremental or args.sample or args.out_dir or args.make_v2_1 or args.budget is not None:
+        sys.exit("--shard-index cannot be combined with --incremental / --sample / --out_dir / --make_v2_1 / --budget "
+                 "(use --daily-budget)")
+    system_prompt, sha = load_frozen_prompt(version)
+    if sha != cfg["prompt_sha256"]:
+        sys.exit(f"prompt file hash {sha[:16]} differs from shard_config.json ({cfg['prompt_sha256'][:16]}); "
+                 f"git pull, or get data/processed/step3/prompt_{version}.txt from the owner")
+    schema = PROMPTS[version]["schema"]
+    files = bulk_shard_files(i)
+    BULK_DIR.mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(files["log"], encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logging.getLogger().addHandler(fh)
+
+    mine, texts = bulk_assigned(cfg, args.candidates, args.cases, i)
+    done = {r["case_id"] for r in s2b.read_jsonl(files["pass1"])}
+    if not done <= set(mine):
+        sys.exit(f"{files['pass1']} holds {len(done - set(mine))} cases outside shard {i}; wrong file?")
+    pending = [c for c in mine if c not in done]
+    if args.limit is not None:
+        pending = pending[:args.limit]
+    log.info("Bulk shard %d of %d: %d cases assigned, %d done, %d to do this run%s | prompt %s sha256 %s (%s) | "
+             "model %s | out %s", i, n, len(mine), len(done), len(pending),
+             f" (--limit {args.limit})" if args.limit is not None else "", version, sha[:16],
+             cfg["routing"], MODEL, files["pass1"])
+    if args.dry_run:
+        print(f"shard {i}/{n}: assigned {len(mine)}, done {len(done)}, pending {len(mine) - len(done)}; "
+              f"prompt {version} {sha[:16]}; inputs OK. No API call.")
+        return
+
+    s2b.load_dotenv()
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        sys.exit("GEMINI_API_KEY not found in environment / .env")
+    client = s2b.genai.Client(api_key=api_key)
+    learnt = json.loads(s2b.SHARED_LIMITS_PATH.read_text()) if s2b.SHARED_LIMITS_PATH.exists() else {}
+    budget = args.daily_budget if args.daily_budget is not None else cfg.get("daily_budget_default", BULK_DAILY_BUDGET)
+    limiter = s2b.make_limiter(learnt.get("rpm") or s2b.DEFAULT_RPM, learnt.get("rpd") or BULK_RPD_DEFAULT,
+                               s2b.read_jsonl(files["requests"]), budget=budget)       # ceiling: all logs here
+    log.info("Quota: this shard %d attempts today (budget %s) | all Gemini jobs on this machine %d / ceiling %s",
+             limiter.count_today, limiter.daily_budget(), limiter.project_today, limiter.project_ceiling())
+    tag = {"provider": "gemini", "model": MODEL, "prompt_version": version, "prompt_sha256": sha[:16],
+           "shard_index": i, "num_shards": n, "candidates_sha256": cfg["candidates_sha256"][:16]}
+    n_ok = n_err = n_att = 0
+    t_start = time.time()
+    for k, cid in enumerate(pending, 1):
+        t0, attempts, status, usage = time.time(), 0, "ok", {}
+        try:
+            resp, attempts = s2b.call_model(client, limiter, build_prompt(cid, texts[cid]), system_prompt,
+                                            response_schema=schema)
+            um = getattr(resp, "usage_metadata", None)
+            if um is not None:
+                usage = {"prompt_tokens": um.prompt_token_count, "completion_tokens": um.candidates_token_count,
+                         "total_tokens": um.total_token_count}
+            schema.model_validate_json(resp.text)
+            rec = json.loads(resp.text)
+            rec["case_id"] = cid
+            rec.update(tag, phase="pass1", created_at=dt.datetime.now().isoformat(timespec="seconds"))
+            s2b.append_jsonl(files["pass1"], rec)
+            n_ok += 1
+        except s2b.DailyQuotaExceeded as e:
+            status, attempts = "daily_quota", getattr(e, "attempts", 0)
+            log.error("Daily quota reached (%s). Progress saved; run the same command again after 15:00 (VN).", e)
+        except (s2b.genai_errors.APIError, json.JSONDecodeError, ValueError, KeyError) as e:
+            attempts = getattr(e, "attempts", None) or attempts or 1
+            status = f"error: {type(e).__name__}"
+            n_err += 1
+            s2b.append_jsonl(files["errors"], {"case_id": cid, "error": f"{type(e).__name__}: {str(e)[:300]}", **tag,
+                                               "time": dt.datetime.now().isoformat(timespec="seconds")})
+            log.warning("%s failed after %d attempts: %s (logged; retried on the next run)", cid, attempts, str(e)[:150])
+        finally:
+            n_att += attempts
+            s2b.append_jsonl(files["requests"], {"time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                                 "time_utc": dt.datetime.now(dt.timezone.utc).isoformat(), **tag,
+                                                 "case_id": cid, "phase": "pass1", "status": status,
+                                                 "attempts": attempts, "seconds": round(time.time() - t0, 2), **usage})
+        if status == "daily_quota":
+            break
+        if k % BULK_PROGRESS_EVERY == 0 or k == len(pending):
+            d = len(done) + n_ok
+            log.info("PROGRESS shard %d: %d/%d cases (%.1f%%) | this run %d ok, %d errors, %d attempts | today %d "
+                     "attempts (budget %s)", i, d, len(mine), 100 * d / max(1, len(mine)), n_ok, n_err, n_att,
+                     limiter.count_today, limiter.daily_budget())
+        time.sleep(args.sleep)
+    d = len(done) + n_ok
+    budget_now = limiter.daily_budget()
+    days = (len(mine) - d) / budget_now if budget_now else float("nan")
+    log.info("=" * 78)
+    log.info("SHARD %d SUMMARY: %d / %d cases structured (%d remaining, about %.1f more days at %s/day) | this run "
+             "%d ok, %d errors, %d attempts, %.1f min", i, d, len(mine), len(mine) - d, days, budget_now, n_ok, n_err,
+             n_att, (time.time() - t_start) / 60)
+    log.info("Result file: %s (send it to the owner when asked)", files["pass1"])
+    log.info("=" * 78)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prompt_version", default=DEFAULT_PROMPT_VERSION, choices=sorted(PROMPTS))
-    ap.add_argument("--provider", default=DEFAULT_PROVIDER, choices=sorted(DEFAULT_MODELS))
+    ap.add_argument("--prompt_version", default=None, choices=sorted(PROMPTS),
+                    help=f"default {DEFAULT_PROMPT_VERSION}; bulk runs: from shard_config.json")
+    ap.add_argument("--provider", default=None, choices=sorted(DEFAULT_MODELS),
+                    help=f"default {DEFAULT_PROVIDER}; bulk runs: gemini (shard_config.json)")
     ap.add_argument("--model", default=None, help="default: gemini-3.5-flash-lite / mistral-medium-2604")
     ap.add_argument("--groups", default="data/processed/step2/v2/preview_3303_v6/case_groups.parquet")
     ap.add_argument("--lookup", default=None, help=f"default: per prompt version, else {DEFAULT_LOOKUP}")
@@ -960,14 +1253,38 @@ def main():
                     help="freeze prompt, sample and checks only (incremental: print the pending count); no API calls")
     ap.add_argument("--make_v2_1", action="store_true",
                     help="structure_v1 only, no API: re-check v2 and build structured_v2_1.jsonl (deterministic cut)")
+    # bulk structuring (T10): see the BULK STRUCTURING section
+    ap.add_argument("--freeze-bulk", "--freeze_bulk", dest="freeze_bulk", type=int, default=None,
+                    help="owner, once, no API: freeze the candidate list into N bulk shards")
+    ap.add_argument("--set-bulk-prompt", "--set_bulk_prompt", dest="set_bulk_prompt", default=None,
+                    choices=sorted(BULK_PROMPTS), help="owner, once after the pilot, no API: the bulk prompt")
+    ap.add_argument("--shard-index", "--shard_index", dest="shard_index", type=int, default=None,
+                    help="bulk: this person's shard (0 = owner)")
+    ap.add_argument("--num-shards", "--num_shards", dest="num_shards", type=int, default=None,
+                    help="bulk: number of shards (must equal shard_config.json)")
+    ap.add_argument("--candidates", default=BULK_CANDIDATES, help="bulk: the frozen candidate list")
+    ap.add_argument("--daily-budget", "--daily_budget", dest="daily_budget", type=int, default=None,
+                    help=f"bulk: attempts per quota day for this shard (default {BULK_DAILY_BUDGET}); all Gemini "
+                         "jobs on this machine together stay <= rpd - 20")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     for name in ("httpx", "httpcore", "httpx2", "google_genai", "urllib3", "aiohttp"):
         logging.getLogger(name).setLevel(logging.WARNING)
-    version = args.prompt_version
+    if args.freeze_bulk is not None:
+        freeze_bulk(args.freeze_bulk, args.candidates, args.cases)
+        return
+    if args.set_bulk_prompt:
+        set_bulk_prompt(args.set_bulk_prompt)
+        return
+    if args.shard_index is not None or args.num_shards is not None:
+        run_bulk(args)
+        return
+    if args.daily_budget is not None:
+        sys.exit("--daily-budget is for bulk runs (--shard-index); pilots use --budget")
+    version = args.prompt_version or DEFAULT_PROMPT_VERSION
     cfg = PROMPTS[version]
     lab1, lab2 = cfg["labels"]
-    provider = args.provider
+    provider = args.provider or DEFAULT_PROVIDER
     model = args.model or DEFAULT_MODELS[provider]
     if provider == "gemini" and model != MODEL:
         sys.exit(f"--provider gemini uses step 2b's client and quota, model {MODEL} only")
