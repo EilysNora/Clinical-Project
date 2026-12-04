@@ -12,7 +12,12 @@ Offline self-test of structure_v3 and checker v4 (scripts/step3_structure_cases.
      tagged confirms_final_dx, course after_dx): 30 calls, no rerun, nothing lost, checker
      moves counted, frozen prompt = data/processed/step3/prompt_structure_v3.txt;
      budget 40 (35 used earlier -> 5 calls) and the project-wide ceiling (478 attempts
-     today in a step-2b log -> 2 calls).
+     today in a step-2b log -> 2 calls);
+  F. checker v5 (2026-12-05) re-routes the pilot_v3 answers: exactly the 4 items found by the
+     pilot-v3 judge change (3 prior-episode clues back to structured_fields, 1 open differential
+     "cannot be ruled out" to diagnostic_confirmation); no unresolved leakage.
+  Part A also holds the v5 strings (month-year / "previous ... infections" / "N years ago"
+  prior episodes; open differentials stay leakage).
 
   python scripts/checks/step3_v3_selftest.py
 """
@@ -40,6 +45,7 @@ LOOKUP_FULL = ROOT / "data/processed/step2/v2/full/group_lookup.csv"
 LOOKUP_V2 = ROOT / "data/processed/step2/v2/preview_3303_v6/group_lookup.csv"
 SAMPLE = ROOT / "data/processed/step3/pilot/sample.csv"
 PILOT_V2 = ROOT / "data/processed/step3/pilot_v2"
+PILOT_V3 = ROOT / "data/processed/step3/pilot_v3"
 RESULTS = {"pass": 0, "fail": 0}
 
 
@@ -69,6 +75,17 @@ NOT_LEAK = [  # (group, field, text, expected class or None = any non-leakage)
     ("Tuberculosis", "history_of_present_illness", "She had a history of tuberculosis in 2015 and completed "
                                                    "treatment.", "allowed_clue"),
     ("Malaria", "physical_exam_findings", "no evidence of malaria stigmata", "negative_test"),
+    # checker v5 (pilot-v3 judge): prior episodes the v4 checker moved
+    ("Tuberculosis", "history_of_present_illness", "The patient received 2 months of TB pleurisy treatment 30 years "
+                                                   "ago and then stopped taking tuberculosis medication.",
+     "allowed_clue"),
+    ("Malaria", "past_medical_history", "reported to have previous uncomplicated malarial infections that were "
+                                        "successfully treated with oral medication", "allowed_clue"),
+    ("Malaria", "history_of_present_illness", "The patient had her first episode of malaria in August of 2010 "
+                                              "during which she was treated with oral quinine.", "allowed_clue"),
+    ("Brucellosis", "history_of_present_illness", "She was first diagnosed with brucellosis in February 2020.",
+     "allowed_clue"),
+    ("Tuberculosis", "lab_findings", "spinal tuberculosis was excluded by a negative culture", "negative_test"),
 ]
 LEAK = [  # (group, field, text, the term that must be `leakage`)
     ("Leishmaniasis", "lab_findings", "indirect immunofluorescence (IIF) positive for anti-Leishmania IgG antibodies, "
@@ -92,6 +109,13 @@ LEAK = [  # (group, field, text, the term that must be `leakage`)
     ("Dengue", "past_medical_history", "DF 22 days before the presentation", "DF"),            # current episode
     ("Dengue", "history_of_present_illness", "He had a history of DF 22 days before the presentation.", "DF"),
     ("Tuberculosis", "history_of_present_illness", "He received HRZE anti-TB therapy.", "TB"),
+    # checker v5: an open differential is a leak, not a negative test
+    ("Brucellosis", "history_of_present_illness", "Preliminary diagnosis is suppurative spondylitis, although "
+                                                  "brucellosis spondylitis cannot be ruled out.", "brucellosis"),
+    ("Tuberculosis", "imaging_findings", "spinal tuberculosis could not be excluded", "tuberculosis"),
+    # checker v5: a month-year date does not beat a recent span (current illness)
+    ("Malaria", "history_of_present_illness", "She was diagnosed with malaria in March 2024, 3 days before "
+                                              "admission.", "malaria"),
 ]
 
 
@@ -340,6 +364,34 @@ def part_e(sample):
     return ok
 
 
+# ------------------------------------------------------------------ F. checker v5 on pilot_v3
+V5_EXPECTED = {("PMC10294669_01", 13): "structured_fields",        # TB pleurisy 30 years ago
+               ("PMC7490107_01", 13): "structured_fields",         # previous uncomplicated malarial infections
+               ("PMC3965942_01", 0): "structured_fields",          # malaria in August of 2010
+               ("PMC9651031_01", 5): "diagnostic_confirmation"}    # brucellosis cannot be ruled out
+
+
+def part_f():
+    print("\n== F. checker v5 re-routes pilot_v3 (stored final = checker v4): exactly the 4 judged items change")
+    if not (PILOT_V3 / "structured_final.jsonl").exists():
+        return check("pilot_v3 files present", False, str(PILOT_V3))
+    lookup = pd.read_csv(LOOKUP_FULL)
+    sample = pd.read_csv(PILOT_V3 / "sample.csv")
+    pats = {r["case_id"]: s3.leak_terms(r, lookup) for r in sample.to_dict("records")}
+    old = {r["case_id"]: r for r in s2b.read_jsonl(PILOT_V3 / "structured_final.jsonl")}
+    changed, unresolved = {}, 0
+    for r in s2b.read_jsonl(PILOT_V3 / "structured_pass1.jsonl"):
+        c = r["case_id"]
+        fin, _ = s3.route_v3(r, pats[c])
+        unresolved += any(h["hit_class"] == "leakage" for h in s3.leakage_hits(c, fin["structured_fields"], pats[c]))
+        for i, (a, b) in enumerate(zip(old[c]["routing"], fin["routing"])):
+            if a["routed_to"] != b["routed_to"]:
+                changed[(c, i)] = b["routed_to"]
+    ok = check("exactly 4 items re-routed, as simulated", changed == V5_EXPECTED, str(changed))
+    ok &= check("no unresolved leakage in the 30 final records", unresolved == 0, str(unresolved))
+    return ok
+
+
 def main():
     logging.basicConfig(level=logging.WARNING)
     sample = pd.read_csv(SAMPLE)
@@ -351,6 +403,7 @@ def main():
     part_c(pats_by_group)
     part_d()
     part_e(sample)
+    part_f()
     print(f"\n{RESULTS['pass']} passed, {RESULTS['fail']} failed")
     print("ALL PASS" if not RESULTS["fail"] else "SOME FAILED")
     sys.exit(0 if not RESULTS["fail"] else 1)

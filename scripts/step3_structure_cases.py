@@ -43,6 +43,11 @@ with its sha256 in prompt_<version>.sha256 and in every record):
   ("COVID-19 vaccinations", "malaria prevention"), prior episodes of the same disease in ANY
   field ("six years back", "history of", a calendar year; allowed_clue with clue=prior_episode)
   and a bare disease name in past_medical_history unless it is a current positive test.
+  Checker v5 (2026-12-05, after the pilot-v3 judge): "N years ago / back" makes a clause a prior
+  episode even with a short span in it ("30 years ago ... 2 months of treatment"); prior-episode
+  cues also match "in <Month> (of) <year>" and "previous <0-2 words> infections / episodes /
+  attacks"; "cannot / could not / not be ruled out / excluded" is an open differential, not a
+  negative test (stays leakage). On pilot_v3 it changes exactly 4 items.
   Case flags in every final record (structure_v2): leak_unresolved, prior_same_disease
   (past_medical_history names a prior episode of the final disease), content_ok
   (chief_complaint non-empty and >= 2 of physical_exam / lab / imaging non-empty).
@@ -148,11 +153,14 @@ DEFAULT_MODELS = {"gemini": MODEL, "mistral": mis.DEFAULT_MODEL}
 REQUEST_LOG = {"gemini": "requests_log.jsonl",              # matched by s2b.PROJECT_LOG_GLOBS
                "mistral": "mistral_requests_log.jsonl"}     # not matched: separate quota
 DEFAULT_PROMPT_VERSION = "structure_v2"
-CHECKER_VERSION = "v4"                     # v2: negative_test / vaccination_context; v3: PMH prior
+CHECKER_VERSION = "v5"                   # v2: negative_test / vaccination_context; v3: PMH prior
                                            # episode = allowed_clue, DF / parasit*, treatment_term;
                                            # v4 (2026-12-03): pilot-v2 false positives fixed (negated
                                            # findings, vaccine / prophylaxis names, prior episodes in
-                                           # any field, bare disease name in PMH), clue column
+                                           # any field, bare disease name in PMH), clue column;
+                                           # v5 (2026-12-05): pilot-v3 judge fixes ("N years ago" beats
+                                           # a short span, month-year / "previous ... infections" prior
+                                           # episodes, "cannot be ruled out" is not a negative test)
 PROMPT_DIR = Path("data/processed/step3")
 PILOT_GROUPS = ["Tuberculosis", "COVID-19", "Leishmaniasis", "Dengue", "Brucellosis", "Malaria"]
 PER_GROUP = 5
@@ -510,13 +518,13 @@ def load_frozen_prompt(version: str) -> tuple:
     text = frozen_text(version)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
         log.info("Froze prompt %s in %s", version, path)
     frozen = path.read_text(encoding="utf-8")
     if frozen != text:
         sys.exit(f"prompt {version} differs from the frozen {path}; create a new prompt version.")
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    path.with_suffix(".sha256").write_text(sha + "\n", encoding="utf-8")
+    path.with_suffix(".sha256").write_text(sha + "\n", encoding="utf-8", newline="\n")   # LF on Windows too
     return PROMPTS[version]["system"], sha
 
 
@@ -665,11 +673,17 @@ PREVENTION_BEFORE = re.compile(r"(?:vaccinat\w*|vaccines?|immuni[sz]ed|immuni[sz
 # checker v4: a prior episode of the same disease is an allowed clue in ANY field when its clause
 # has one of these markers (years ago / back, a calendar year, childhood, "history of", ...).
 # Days / weeks / months "ago" are not enough outside past_medical_history (often the current illness).
+MONTH = (r"(?:January|February|March|April|May|June|July|August|September|October|November|"
+         r"December)")
 PRIOR_EPISODE_CUE = re.compile(r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|several|"
                                r"many|a few)\s+years?\s+(?:ago|back|before|earlier|previously|prior)\b|"
                                r"\b(?:in|since)\s+(?:19|20)\d\d\b|\bchildhood\b|\bas a (?:child|boy|girl)\b|"
                                r"\bhistory of\b|\bpast history\b|\bprevious(?:ly)?\s+(?:diagnosed|treated|had|"
-                               r"episode|infection)\b|\bprior\s+(?:episode|infection|history)\b", re.IGNORECASE)
+                               r"episode|infection)\b|\bprior\s+(?:episode|infection|history)\b|"
+                               # checker v5: "in February 2020", "previous uncomplicated malarial infections"
+                               r"\b(?:in|since)\s+" + MONTH + r"\s+(?:of\s+)?(?:19|20)\d\d\b|"
+                               r"\bprevious(?:ly)?\s+(?:[\w-]+\s+){0,2}?(?:infections?|episodes?|attacks?)\b",
+                               re.IGNORECASE)
 # past_medical_history: markers as before (HISTORY_MARKER) + "years back"; a bare disease name there
 # (e.g. "brucellosis") is a prior condition unless the clause is a current positive test / diagnosis
 PMH_CURRENT_CUE = re.compile(r"\bpositiv\w*|\bconfirm\w*|\bPCR\b|\bsmear\b|\bcultur\w*|\bserolog\w*|"
@@ -682,10 +696,18 @@ RECENT_TIME = re.compile(r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine
                          r"(?:days?|weeks?|wks?)\b|\b(?:\d|one|two|three|a|a few|few)\s+months?\b|"
                          r"\b(?:last|past|previous|preceding|recent)\s+(?:days?|weeks?|month)\b|\brecently\b",
                          re.IGNORECASE)
+# checker v5: "N years ago / back" dates the clause to a prior episode even when it also has a
+# short span ("TB pleurisy 30 years ago, treated for 2 months"): it wins over RECENT_TIME
+YEARS_AGO = re.compile(r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|several|many)\s+years?\s+"
+                       r"(?:ago|back)\b", re.IGNORECASE)
+# checker v5: an open differential ("brucellosis cannot be ruled out") is not a negative test
+OPEN_DIFF = re.compile(r"\b(?:can ?not|could not|cannot|not)\s+(?:be\s+)?(?:ruled out|excluded)\b", re.IGNORECASE)
 
 
 def is_negative_test(item: str, start: int, end: int) -> bool:
     c = _clause(item, start, end)
+    if OPEN_DIFF.search(c):                      # v5: open differential, not a negative result
+        return False
     if bool(NEGATION_CUE.search(c)) and not POSITIVE_CUE.search(NEGATION_CUE.sub(" ", c)):
         return True
     # v4: negated finding before the term, no strong positive cue in between
@@ -713,6 +735,8 @@ def is_prevention_name(item: str, start: int, end: int) -> bool:
 def is_prior_episode(field: str, item: str, start: int, end: int) -> bool:
     """v4: prior episode of the same disease (allowed clue, case flag prior_same_disease)."""
     c = _clause(item, start, end)
+    if YEARS_AGO.search(c):                      # v5: "N years ago" wins over a short span
+        return True
     if RECENT_TIME.search(c):
         return False
     if field == "past_medical_history":

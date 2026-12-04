@@ -79,7 +79,11 @@ Không gửi `.env`. Gửi file nhiều lần cũng không sao: khi gộp, chủ
 Vẫn dùng repo, `.venv`, `.env` và API key như bước 2b. Nhóm có **4 shard**: shard 0 là chủ repo,
 shard 1–3 là thành viên. Shard này **khác** shard của bước 2b, nên chủ repo sẽ báo lại số `<i>` của bạn.
 
-1. Lấy code mới: `git pull` (nhánh chủ repo chỉ định).
+1. Lấy code mới từ nhánh `main`:
+   ```
+   git checkout main
+   git pull
+   ```
 2. Đặt các file chủ repo gửi vào đúng vị trí:
    ```
    data/processed/step3/structure_candidates.csv
