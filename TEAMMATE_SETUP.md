@@ -1,4 +1,4 @@
-# Hướng dẫn cho thành viên nhóm: gán nhãn bước 2b (shard)
+# Hướng dẫn cho thành viên nhóm: gán nhãn bước 2b và cấu trúc hóa bước 3 (shard)
 
 Mỗi người chạy **một phần (shard)** của dữ liệu bằng **tài khoản Google và API key của chính mình**.
 Không bao giờ gửi API key cho người khác, không commit file `.env`.
@@ -74,6 +74,39 @@ Khi chủ repo yêu cầu, chỉ gửi **một file**:
 `data/processed/step2/v2/labels_raw_shard<i>.jsonl`.
 Không gửi `.env`. Gửi file nhiều lần cũng không sao: khi gộp, chủ repo sẽ kiểm tra và bỏ qua các case đã gộp trước đó.
 
+## Bước 3: cấu trúc hóa case (shard, từ ngày chủ repo báo)
+
+Vẫn dùng repo, `.venv`, `.env` và API key như bước 2b. Nhóm có **4 shard**: shard 0 là chủ repo,
+shard 1–3 là thành viên. Shard này **khác** shard của bước 2b, nên chủ repo sẽ báo lại số `<i>` của bạn.
+
+1. Lấy code mới: `git pull` (nhánh chủ repo chỉ định).
+2. Đặt các file chủ repo gửi vào đúng vị trí:
+   ```
+   data/processed/step3/structure_candidates.csv
+   data/processed/step3/bulk/shards/shard_config.json
+   ```
+   `data/processed/step2/keyword_filtered.parquet` thì bạn đã có từ bước 2b. Prompt
+   (`data/processed/step3/prompt_structure_v*.txt`) đã có sẵn trong repo.
+   Lệnh tạo thư mục: `mkdir data\processed\step3\bulk\shards -Force`.
+3. Kiểm tra trước, lệnh này không gọi API:
+   ```
+   python scripts/step3_structure_cases.py --shard-index <i> --num-shards 4 --dry_run
+   ```
+   Kết quả phải là `shard <i>/4: assigned ..., inputs OK`.
+4. Chạy thử 5 case: thêm `--limit 5`. Sau đó, mỗi ngày sau 15:00 giờ Việt Nam, chạy:
+   ```
+   python scripts/step3_structure_cases.py --shard-index <i> --num-shards 4
+   ```
+   Mỗi request là một case. Một shard có khoảng 610–665 case, nên mất khoảng 2 ngày với
+   480 request/ngày. Script tự dừng khi hết quota và chạy tiếp được: cứ chạy lại đúng lệnh trên,
+   case đã xong sẽ được bỏ qua, case lỗi sẽ được thử lại. Log nằm ở
+   `data/processed/step3/bulk/run_shard<i>.log`.
+5. Gửi chủ repo **một file**: `data/processed/step3/bulk/structured_pass1_shard<i>.jsonl`.
+
+Script sẽ từ chối chạy nếu prompt, model, số shard, danh sách case hoặc nội dung case không khớp
+với `shard_config.json`. Không sửa các file đó. Nếu gặp thông báo `prompt is not chosen yet`,
+hãy xin chủ repo `shard_config.json` bản mới (chủ repo chọn prompt sau buổi pilot).
+
 ## Lỗi thường gặp
 
 | Thông báo | Cách xử lý |
@@ -83,3 +116,5 @@ Không gửi `.env`. Gửi file nhiều lần cũng không sao: khi gộp, chủ
 | `prompt ... differs` | Chạy `git pull`, hoặc xin lại `prompt_v2.txt` |
 | `... is not the input file` | Sai file `keyword_filtered.parquet`; xin lại chủ repo |
 | `Daily quota reached` | Bình thường: đã hết quota hôm nay, chạy lại sau 15:00 ngày mai |
+| Bước 3: `shard_config.json missing` / `prompt is not chosen yet` | Xin chủ repo `data/processed/step3/bulk/shards/shard_config.json` (bản mới nhất) |
+| Bước 3: `not the frozen candidate list` / `case texts differ` | Xin lại `structure_candidates.csv` / `keyword_filtered.parquet` |
