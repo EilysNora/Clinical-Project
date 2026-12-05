@@ -2,6 +2,7 @@
 Merge the step-3 bulk structuring shards (task T10) and build the final structured cases.
 
 Inputs (data/processed/step3/bulk/): structured_pass1_shard<i>.jsonl of every shard (0 = owner),
+helpers' sub-shard files structured_pass1_shard<i>_sub<j>.jsonl (see shards/shard<i>_subs.json),
 shards/shard_config.json (frozen candidates, N, prompt). Shard files are never modified, so the
 merge can be re-run at any time: records already merged are recognised and skipped.
 
@@ -13,6 +14,9 @@ Checks per record (reason code in merge_rejected.csv), as in scripts/merge_shard
   shard_meta        shard_index / num_shards / candidates_sha256 differ from the file's shard / config
   not_in_candidates case_id is not in the frozen candidate list
   wrong_shard       sha1(case_id) % N is not this file's shard
+  sub_meta          (sub-shard files) sub_index / num_subs / subs_sha256 differ from shard<i>_subs.json;
+                    or a sub-shard record in a plain shard file
+  wrong_sub         (sub-shard files) case_id is not in this sub-shard's frozen list
   duplicate         case_id appears more than once in the shard files (first kept)
   conflict          case_id already merged with a different record (identical = already_merged)
 
@@ -53,8 +57,8 @@ import step3_structure_cases as s3  # noqa: E402
 MIN_IDLE_SECONDS = 120
 
 
-def check(rec: dict, i: int, cfg: dict, cand_ids: set):
-    """(reason, detail) if the record is rejected, else None."""
+def check(rec: dict, i: int, cfg: dict, cand_ids: set, j=None, subs=None):
+    """(reason, detail) if the record is rejected, else None. j / subs: sub-shard file."""
     schema = s3.PROMPTS[cfg["prompt_version"]]["schema"]
     try:
         schema.model_validate({k: rec[k] for k in schema.model_fields if k in rec})
@@ -72,6 +76,14 @@ def check(rec: dict, i: int, cfg: dict, cand_ids: set):
         return "not_in_candidates", ""
     if s2b.shard_of(cid, cfg["num_shards"]) != i:
         return "wrong_shard", f"belongs to shard {s2b.shard_of(cid, cfg['num_shards'])}"
+    if subs is not None:
+        if (rec.get("sub_index"), rec.get("num_subs"), rec.get("subs_sha256")) != (
+                j, subs["num_subs"], subs["cases_sha256"][:16]):
+            return "sub_meta", f"{rec.get('sub_index')} {rec.get('num_subs')} {rec.get('subs_sha256')}"
+        if cid not in subs["case_set"][j]:
+            return "wrong_sub", f"sub {s2b.sub_of(cid, subs['num_subs'])} by hash, not in sub {j}'s list"
+    elif "sub_index" in rec:
+        return "sub_meta", "sub-shard record in a plain shard file"
     return None
 
 
@@ -122,47 +134,68 @@ def main(argv=None):
     files = sorted(args.files if args.files is not None else glob.glob(str(bulk / "structured_pass1_shard*.jsonl")))
     if not files:
         sys.exit(f"no shard files found ({bulk / 'structured_pass1_shard*.jsonl'})")
+    subs_of = {}
     for fpath in files:
-        m = re.search(r"structured_pass1_shard(\d+)\.jsonl$", fpath)
+        m = re.search(r"structured_pass1_shard(\d+)(?:_sub(\d+))?\.jsonl$", fpath)
         if not m or not 0 <= int(m.group(1)) < n:
-            sys.exit(f"{fpath}: file name must be structured_pass1_shard<i>.jsonl with 0 <= i < {n}")
+            sys.exit(f"{fpath}: file name must be structured_pass1_shard<i>.jsonl or "
+                     f"structured_pass1_shard<i>_sub<j>.jsonl with 0 <= i < {n}")
+        if m.group(2) is not None:
+            i, j = int(m.group(1)), int(m.group(2))
+            if i not in subs_of:
+                subs_of[i] = s3.load_bulk_subs(i, cfg)
+                if subs_of[i] is None:
+                    sys.exit(f"{fpath}: sub-shard file but {s3.bulk_subs_path(i)} is missing")
+                subs_of[i]["case_set"] = {int(k): set(v) for k, v in subs_of[i]["cases"].items()}
+            if not 0 <= j < subs_of[i]["num_subs"]:
+                sys.exit(f"{fpath}: sub index {j} outside 0..{subs_of[i]['num_subs'] - 1} of {s3.bulk_subs_path(i)}")
         if not args.dry_run and time.time() - Path(fpath).stat().st_mtime < MIN_IDLE_SECONDS:
             sys.exit(f"{fpath} was written less than {MIN_IDLE_SECONDS} s ago; is its run still going? "
                      "Stop it (or wait) and merge again.")
     merged_path = bulk / "structured_pass1.jsonl"
     existing = {r["case_id"]: r for r in s2b.read_jsonl(merged_path)}
 
-    accepted, rejected, seen, stats = [], [], {}, {}
+    accepted, rejected, seen, stats, file_stats = [], [], {}, {}, {}
     for fpath in files:
-        i = int(re.search(r"shard(\d+)\.jsonl$", fpath).group(1))
+        m = re.search(r"shard(\d+)(?:_sub(\d+))?\.jsonl$", fpath)
+        i, j = int(m.group(1)), (None if m.group(2) is None else int(m.group(2)))
+        subs = subs_of.get(i) if j is not None else None
+        label = f"{i}" + ("" if j is None else f" sub{j}")
         st = stats.setdefault(i, Counter())
+        fst = file_stats.setdefault(label, Counter())
         for ln, line in enumerate(open(fpath, encoding="utf-8"), 1):
             if not line.strip():
                 continue
             st["lines"] += 1
+            fst["lines"] += 1
             try:
                 rec = json.loads(line)
                 cid = rec["case_id"]
             except (json.JSONDecodeError, KeyError, TypeError):
-                rejected.append({"shard": i, "line": ln, "case_id": None, "reason": "invalid_json", "detail": line[:100]})
+                rejected.append({"shard": label, "line": ln, "case_id": None, "reason": "invalid_json",
+                                 "detail": line[:100]})
                 st["rejected"] += 1
+                fst["rejected"] += 1
                 continue
-            res = check(rec, i, cfg, cand_ids)
+            res = check(rec, i, cfg, cand_ids, j, subs)
             if res is None and cid in seen:
                 res = ("duplicate", f"first in shard {seen[cid]}")
             if res is None and cid in existing:
                 if existing[cid] == rec:
                     st["already_merged"] += 1
-                    seen[cid] = i
+                    fst["already_merged"] += 1
+                    seen[cid] = label
                     continue
                 res = ("conflict", "already in structured_pass1.jsonl with a different record")
             if res:
-                rejected.append({"shard": i, "line": ln, "case_id": cid, "reason": res[0], "detail": res[1]})
+                rejected.append({"shard": label, "line": ln, "case_id": cid, "reason": res[0], "detail": res[1]})
                 st["rejected"] += 1
+                fst["rejected"] += 1
                 continue
-            seen[cid] = i
+            seen[cid] = label
             accepted.append(rec)
             st["accepted"] += 1
+            fst["accepted"] += 1
 
     shard_dir = s3.BULK_SHARD_DIR
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -189,6 +222,18 @@ def main(argv=None):
         st = stats.get(i, Counter())
         L.append(f"| {i}{'' if i in stats else ' (no file)'} | {st['lines']} | {st['accepted']} | {st['already_merged']} | "
                  f"{st['rejected']} | {done_per[i]:,} / {assigned[i]:,} ({done_per[i] / max(1, assigned[i]):.1%}) |")
+    for i, subs in sorted(subs_of.items()):
+        L += ["", f"Shard {i} sub-shards ({s3.bulk_subs_path(i).as_posix()}, frozen {subs['created_at']}, "
+              f"{subs['already_structured']} already structured before):", "",
+              "| sub | file lines | accepted | already merged | rejected | structured / assigned |",
+              "|---|---|---|---|---|---|"]
+        for j in range(subs["num_subs"]):
+            fst = file_stats.get(f"{i} sub{j}", Counter())
+            sset = subs["case_set"][j]
+            k = len(sset & structured)
+            L.append(f"| {i} sub{j}{'' if f'{i} sub{j}' in file_stats else ' (no file)'} | {fst['lines']} | "
+                     f"{fst['accepted']} | {fst['already_merged']} | {fst['rejected']} | {k:,} / {len(sset):,} "
+                     f"({k / max(1, len(sset)):.1%}) |")
     L += ["", f"- all candidates structured: {len(structured):,} / {len(cand_ids):,} ({len(structured) / len(cand_ids):.1%})"]
     if rejected:
         reasons = Counter(r["reason"] for r in rejected)

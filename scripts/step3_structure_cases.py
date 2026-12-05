@@ -117,6 +117,11 @@ Bulk structuring (task T10, 2026-12-05; section BULK STRUCTURING): the frozen ca
   owner, after the pilot: python scripts/step3_structure_cases.py --set-bulk-prompt structure_v3   (or structure_v2)
   everyone    : python scripts/step3_structure_cases.py --shard-index <i> --num-shards 4 [--limit 5] [--dry_run]
                 -> data/processed/step3/bulk/structured_pass1_shard<i>.jsonl
+  sub-shards (2026-12-05), a shard whose owner cannot run it; owner, once (merge a partial shard file first):
+                python scripts/step3_structure_cases.py --shard-index 2 --num-shards 4 --freeze-subs 4
+                -> bulk/shards/shard2_subs.json (still-unstructured cases, sha1("sub:" + case_id) % M)
+  helper j    : python scripts/step3_structure_cases.py --shard-index 2 --num-shards 4 --sub-index <j> --num-subs 4
+                -> data/processed/step3/bulk/structured_pass1_shard2_sub<j>.jsonl
 
   python scripts/step3_structure_cases.py --dry_run   # prompt freeze + sample + checks, no API
   python scripts/step3_structure_cases.py             # structure_v2 run, Mistral (resumable)
@@ -1078,9 +1083,66 @@ def load_bulk_config(require_prompt=True) -> dict:
     return cfg
 
 
-def bulk_shard_files(i: int) -> dict:
-    return {"pass1": BULK_DIR / f"structured_pass1_shard{i}.jsonl", "errors": BULK_DIR / f"errors_shard{i}.jsonl",
-            "requests": BULK_DIR / f"requests_log_shard{i}.jsonl", "log": BULK_DIR / f"run_shard{i}.log"}
+def bulk_shard_files(i: int, j=None) -> dict:
+    stem = f"shard{i}" + ("" if j is None else f"_sub{j}")
+    return {"pass1": BULK_DIR / f"structured_pass1_{stem}.jsonl", "errors": BULK_DIR / f"errors_{stem}.jsonl",
+            "requests": BULK_DIR / f"requests_log_{stem}.jsonl", "log": BULK_DIR / f"run_{stem}.log"}
+
+
+# Sub-shards (2026-12-05, as step 2b): a shard whose owner cannot run it is split once, by the
+# owner, into M helpers' sub-shards over its cases NOT yet structured (merged structured_pass1.jsonl;
+# a partial structured_pass1_shard<i>.jsonl must be merged first):
+#   owner : --shard-index i --num-shards N --freeze-subs M   -> bulk/shards/shard<i>_subs.json
+#   helper: --shard-index i --num-shards N --sub-index j --num-subs M
+#           -> structured_pass1_shard<i>_sub<j>.jsonl (+ errors / requests_log / run log, same stem)
+# sub = sha1("sub:" + case_id) % M (s2b.sub_of); same prompt / model / checker / limiter rules.
+# Once shard<i>_subs.json exists, --shard-index i without --sub-index is refused.
+def bulk_subs_path(i: int) -> Path:
+    return BULK_SHARD_DIR / f"shard{i}_subs.json"
+
+
+def load_bulk_subs(i: int, cfg: dict):
+    """Sub-shard file of bulk shard i, or None. Exits if it does not match shard_config / itself."""
+    p = bulk_subs_path(i)
+    if not p.exists():
+        return None
+    subs = json.loads(p.read_text(encoding="utf-8"))
+    if (subs.get("shard_index"), subs.get("num_shards"), subs.get("candidates_sha256"), subs.get("prompt_sha256")) != (
+            i, cfg["num_shards"], cfg["candidates_sha256"][:16], cfg["prompt_sha256"][:16]):
+        sys.exit(f"{p} does not belong to shard {i} of this shard_config.json; ask the owner")
+    m = subs["num_subs"]
+    ids = [c for j in range(m) for c in subs["cases"][str(j)]]
+    if s2b.ids_sha256(ids) != subs["cases_sha256"] or len(ids) != len(set(ids)) or any(
+            s2b.sub_of(c, m) != j for j in range(m) for c in subs["cases"][str(j)]) or any(
+            s2b.shard_of(c, cfg["num_shards"]) != i for c in ids):
+        sys.exit(f"{p} is corrupted (case list / hash / sub assignment); ask the owner for the file")
+    return subs
+
+
+def freeze_bulk_subs(i: int, num_subs: int, cfg: dict, candidates_path, cases_path):
+    """Once per shard, owner, no API: freeze shard i's still-unstructured cases into M sub-shards."""
+    p = bulk_subs_path(i)
+    if p.exists():
+        sys.exit(f"{p} already exists; sub-shards are frozen once and never changed")
+    if i < 1 or num_subs < 2:
+        sys.exit("--freeze-subs M needs --shard-index >= 1 (a teammate's shard) and M >= 2")
+    mine, _ = bulk_assigned(cfg, candidates_path, cases_path, i)
+    merged = {r["case_id"] for r in s2b.read_jsonl(BULK_DIR / "structured_pass1.jsonl")}
+    partial = {r["case_id"] for r in s2b.read_jsonl(bulk_shard_files(i)["pass1"])}
+    if partial - merged:
+        sys.exit(f"structured_pass1_shard{i}.jsonl has {len(partial - merged)} cases not merged yet; "
+                 "run scripts/merge_structured_shards.py first")
+    todo = [c for c in mine if c not in merged]                     # processing order kept
+    groups = {str(j): [c for c in todo if s2b.sub_of(c, num_subs) == j] for j in range(num_subs)}
+    subs = {"shard_index": i, "num_shards": cfg["num_shards"], "candidates_sha256": cfg["candidates_sha256"][:16],
+            "prompt_sha256": cfg["prompt_sha256"][:16], "num_subs": num_subs,
+            "assignment": "sha1('sub:' + case_id) % num_subs over the shard's cases not in structured_pass1.jsonl",
+            "shard_assigned": len(mine), "already_structured": len(set(mine) & merged),
+            "cases_sha256": s2b.ids_sha256(todo), "sub_sizes": {k: len(v) for k, v in groups.items()},
+            "created_at": dt.datetime.now().isoformat(timespec="seconds"), "cases": groups}
+    p.write_text(json.dumps(subs, indent=1) + "\n", encoding="utf-8", newline="\n")
+    log.info("Froze bulk shard %d: %d assigned, %d already structured, %d left -> %d sub-shards %s (%s)",
+             i, len(mine), len(set(mine) & merged), len(todo), num_subs, subs["sub_sizes"], p)
 
 
 def bulk_assigned(cfg: dict, candidates_path, cases_path, shard_index: int) -> tuple:
@@ -1161,30 +1223,55 @@ def run_bulk(args):
     if args.incremental or args.sample or args.out_dir or args.make_v2_1 or args.budget is not None:
         sys.exit("--shard-index cannot be combined with --incremental / --sample / --out_dir / --make_v2_1 / --budget "
                  "(use --daily-budget)")
+    use_sub = args.sub_index is not None or args.num_subs is not None
+    if use_sub and (args.sub_index is None or args.num_subs is None):
+        sys.exit("give both --sub-index and --num-subs")
+    if use_sub and args.freeze_subs is not None:
+        sys.exit("--freeze-subs cannot be combined with --sub-index / --num-subs")
     system_prompt, sha = load_frozen_prompt(version)
     if sha != cfg["prompt_sha256"]:
         sys.exit(f"prompt file hash {sha[:16]} differs from shard_config.json ({cfg['prompt_sha256'][:16]}); "
                  f"git pull, or get data/processed/step3/prompt_{version}.txt from the owner")
+    if args.freeze_subs is not None:
+        freeze_bulk_subs(i, args.freeze_subs, cfg, args.candidates, args.cases)
+        return
+    subs = load_bulk_subs(i, cfg)
+    if use_sub:
+        if subs is None:
+            sys.exit(f"{bulk_subs_path(i)} missing: shard {i} is not split into sub-shards; get the file from the owner")
+        if args.num_subs != subs["num_subs"] or not 0 <= args.sub_index < args.num_subs:
+            sys.exit(f"--num-subs must be {subs['num_subs']} and 0 <= --sub-index < it")
+    elif subs is not None:
+        sys.exit(f"shard {i} is split into sub-shards ({bulk_subs_path(i)}): run with --sub-index j "
+                 f"--num-subs {subs['num_subs']}")
+    j = args.sub_index if use_sub else None
+    unit = f"shard {i}" + ("" if j is None else f" sub {j}")
     schema = PROMPTS[version]["schema"]
-    files = bulk_shard_files(i)
+    files = bulk_shard_files(i, j)
     BULK_DIR.mkdir(parents=True, exist_ok=True)
     fh = logging.FileHandler(files["log"], encoding="utf-8")
     fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logging.getLogger().addHandler(fh)
 
     mine, texts = bulk_assigned(cfg, args.candidates, args.cases, i)
+    if use_sub:
+        frozen = subs["cases"][str(j)]
+        if not set(frozen) <= set(mine):
+            sys.exit(f"{bulk_subs_path(i)} lists cases outside shard {i}; ask the owner")
+        mine = frozen
     done = {r["case_id"] for r in s2b.read_jsonl(files["pass1"])}
     if not done <= set(mine):
-        sys.exit(f"{files['pass1']} holds {len(done - set(mine))} cases outside shard {i}; wrong file?")
+        sys.exit(f"{files['pass1']} holds {len(done - set(mine))} cases outside {unit}; wrong file?")
     pending = [c for c in mine if c not in done]
     if args.limit is not None:
         pending = pending[:args.limit]
-    log.info("Bulk shard %d of %d: %d cases assigned, %d done, %d to do this run%s | prompt %s sha256 %s (%s) | "
-             "model %s | out %s", i, n, len(mine), len(done), len(pending),
-             f" (--limit {args.limit})" if args.limit is not None else "", version, sha[:16],
+    log.info("Bulk %s of %d%s: %d cases assigned, %d done, %d to do this run%s | prompt %s sha256 %s (%s) | "
+             "model %s | out %s", unit, n, f" ({subs['num_subs']} subs)" if use_sub else "", len(mine), len(done),
+             len(pending), f" (--limit {args.limit})" if args.limit is not None else "", version, sha[:16],
              cfg["routing"], MODEL, files["pass1"])
     if args.dry_run:
-        print(f"shard {i}/{n}: assigned {len(mine)}, done {len(done)}, pending {len(mine) - len(done)}; "
+        print(f"shard {i}/{n}" + ("" if j is None else f" sub {j}/{subs['num_subs']}") +
+              f": assigned {len(mine)}, done {len(done)}, pending {len(mine) - len(done)}; "
               f"prompt {version} {sha[:16]}; inputs OK. No API call.")
         return
 
@@ -1201,6 +1288,8 @@ def run_bulk(args):
              limiter.count_today, limiter.daily_budget(), limiter.project_today, limiter.project_ceiling())
     tag = {"provider": "gemini", "model": MODEL, "prompt_version": version, "prompt_sha256": sha[:16],
            "shard_index": i, "num_shards": n, "candidates_sha256": cfg["candidates_sha256"][:16]}
+    if use_sub:
+        tag.update(sub_index=j, num_subs=subs["num_subs"], subs_sha256=subs["cases_sha256"][:16])
     n_ok = n_err = n_att = 0
     t_start = time.time()
     for k, cid in enumerate(pending, 1):
@@ -1238,16 +1327,16 @@ def run_bulk(args):
             break
         if k % BULK_PROGRESS_EVERY == 0 or k == len(pending):
             d = len(done) + n_ok
-            log.info("PROGRESS shard %d: %d/%d cases (%.1f%%) | this run %d ok, %d errors, %d attempts | today %d "
-                     "attempts (budget %s)", i, d, len(mine), 100 * d / max(1, len(mine)), n_ok, n_err, n_att,
+            log.info("PROGRESS %s: %d/%d cases (%.1f%%) | this run %d ok, %d errors, %d attempts | today %d "
+                     "attempts (budget %s)", unit, d, len(mine), 100 * d / max(1, len(mine)), n_ok, n_err, n_att,
                      limiter.count_today, limiter.daily_budget())
         time.sleep(args.sleep)
     d = len(done) + n_ok
     budget_now = limiter.daily_budget()
     days = (len(mine) - d) / budget_now if budget_now else float("nan")
     log.info("=" * 78)
-    log.info("SHARD %d SUMMARY: %d / %d cases structured (%d remaining, about %.1f more days at %s/day) | this run "
-             "%d ok, %d errors, %d attempts, %.1f min", i, d, len(mine), len(mine) - d, days, budget_now, n_ok, n_err,
+    log.info("%s SUMMARY: %d / %d cases structured (%d remaining, about %.1f more days at %s/day) | this run "
+             "%d ok, %d errors, %d attempts, %.1f min", unit.upper(), d, len(mine), len(mine) - d, days, budget_now, n_ok, n_err,
              n_att, (time.time() - t_start) / 60)
     log.info("Result file: %s (send it to the owner when asked)", files["pass1"])
     log.info("=" * 78)
@@ -1286,6 +1375,12 @@ def main():
                     help="bulk: this person's shard (0 = owner)")
     ap.add_argument("--num-shards", "--num_shards", dest="num_shards", type=int, default=None,
                     help="bulk: number of shards (must equal shard_config.json)")
+    ap.add_argument("--sub-index", "--sub_index", dest="sub_index", type=int, default=None,
+                    help="bulk: helper's sub-shard of --shard-index (needs bulk/shards/shard<i>_subs.json)")
+    ap.add_argument("--num-subs", "--num_subs", dest="num_subs", type=int, default=None,
+                    help="bulk: number of sub-shards (must equal shard<i>_subs.json)")
+    ap.add_argument("--freeze-subs", "--freeze_subs", dest="freeze_subs", type=int, default=None,
+                    help="owner, once per shard, no API: split --shard-index's unstructured cases into M sub-shards")
     ap.add_argument("--candidates", default=BULK_CANDIDATES, help="bulk: the frozen candidate list")
     ap.add_argument("--daily-budget", "--daily_budget", dest="daily_budget", type=int, default=None,
                     help=f"bulk: attempts per quota day for this shard (default {BULK_DAILY_BUDGET}); all Gemini "
@@ -1305,6 +1400,8 @@ def main():
         return
     if args.daily_budget is not None:
         sys.exit("--daily-budget is for bulk runs (--shard-index); pilots use --budget")
+    if args.sub_index is not None or args.num_subs is not None or args.freeze_subs is not None:
+        sys.exit("--sub-index / --num-subs / --freeze-subs are valid only together with --shard-index / --num-shards")
     version = args.prompt_version or DEFAULT_PROMPT_VERSION
     cfg = PROMPTS[version]
     lab1, lab2 = cfg["labels"]

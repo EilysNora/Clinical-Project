@@ -107,6 +107,14 @@ shard 1–3 là thành viên. Shard này **khác** shard của bước 2b, nên 
    `data/processed/step3/bulk/run_shard<i>.log`.
 5. Gửi chủ repo **một file**: `data/processed/step3/bulk/structured_pass1_shard<i>.jsonl`.
 
+**Người hỗ trợ shard 2 (sub-shard):** shard 2 được chia thành 4 sub-shard `j` = 0–3. Ngoài các file
+ở bước 2, đặt thêm `data/processed/step3/bulk/shards/shard2_subs.json` (chủ repo gửi), rồi chạy:
+```
+python scripts/step3_structure_cases.py --shard-index 2 --num-shards 4 --sub-index <j> --num-subs 4 --dry_run
+python scripts/step3_structure_cases.py --shard-index 2 --num-shards 4 --sub-index <j> --num-subs 4
+```
+Gửi chủ repo file `data/processed/step3/bulk/structured_pass1_shard2_sub<j>.jsonl`.
+
 Script sẽ từ chối chạy nếu prompt, model, số shard, danh sách case hoặc nội dung case không khớp
 với `shard_config.json`. Không sửa các file đó. Nếu gặp thông báo `prompt is not chosen yet`,
 hãy xin chủ repo `shard_config.json` bản mới (chủ repo chọn prompt sau buổi pilot).

@@ -16,6 +16,9 @@ No API call (fake Gemini client), works in a temporary directory with the real c
      / not_in_candidates; final records routed (checker moves); re-merge = already_merged; conflict;
      a file written < 2 min ago is refused
   G. fallback structure_v2: freeze, set, run, merge -> HPI list, leaking items moved, model lists kept
+  H. sub-shards of shard 2: freeze refused before a partial shard file is merged; --freeze-subs 4
+     (unstructured cases only, sha1("sub:" + id) % 4, bulk order); guards; sub runs + resume + shared
+     ceiling; merge accepts sub files, rejects wrong_sub / sub_meta, reports per sub-shard
 
   python scripts/checks/step3_bulk_selftest.py
 """
@@ -345,8 +348,127 @@ def part_bf(cand):
         merge([])
         rej = pd.read_csv(s3.BULK_SHARD_DIR / "merge_rejected.csv")
         check("F changed record of a merged case -> conflict", "conflict" in set(rej["reason"]))
+        f1.write_text("\n".join([json.dumps({**json.loads(lines[0]), "created_at": p1[0]["created_at"]})]
+                                + lines[1:]) + "\n", encoding="utf-8")
+        part_h(cand, cfg)
     finally:
         os.chdir(cwd)
+
+
+# ------------------------------------------------------------------ H. sub-shards of shard 2
+def part_h(cand, cfg):
+    """Continues in part B-F's directory: shard 2 has 2 merged cases (part E ceiling run)."""
+    print("\n== H. sub-shards of shard 2 (same temporary directory)")
+    bulk, sd = s3.BULK_DIR, s3.BULK_SHARD_DIR
+    base = ["--shard-index", "2", "--num-shards", "4"]
+    mine2 = [c for c in s3.bulk_order(cand) if s2b.shard_of(c, 4) == 2]
+    f2 = bulk / "structured_pass1_shard2.jsonl"
+    FakeModels.calls = 0
+    run(base + ["--limit", "2"])
+    check("H freeze refused while structured_pass1_shard2.jsonl has unmerged cases",
+          "not merged yet" in str(run(base + ["--freeze-subs", "4"])) and not s3.bulk_subs_path(2).exists())
+    age(sorted(bulk.glob("structured_pass1_shard*.jsonl")))
+    merge([])
+    merged = {x["case_id"] for x in read(bulk / "structured_pass1.jsonl")}
+    done2 = [c for c in mine2 if c in merged]
+    r = run(base + ["--freeze-subs", "4"])
+    subs = json.loads(s3.bulk_subs_path(2).read_text(encoding="utf-8"))
+    lists = [subs["cases"][str(j)] for j in range(4)]
+    allc = [c for x in lists for c in x]
+    check("H freeze M=4: the shard's unstructured cases only, each in exactly one sub (sha1('sub:' + id) % 4)",
+          r is None and len(done2) == 4 and sorted(allc) == sorted(set(mine2) - merged)
+          and all(s2b.sub_of(c, 4) == j for j, x in enumerate(lists) for c in x)
+          and subs["already_structured"] == 4 and subs["shard_assigned"] == len(mine2)
+          and sum(subs["sub_sizes"].values()) == len(mine2) - 4, f"{r} {subs['sub_sizes']}")
+    check("H sub lists keep the bulk processing order", all(x == [c for c in mine2 if c in set(x)] for x in lists))
+    check("H second freeze refused", "frozen once" in str(run(base + ["--freeze-subs", "4"])))
+    check("H freeze of shard 0 refused", "--shard-index >= 1" in str(run(["--shard-index", "0", "--num-shards", "4",
+                                                                          "--freeze-subs", "3"])))
+    for name, argv, msg in [
+            ("shard 2 without --sub-index", base + ["--dry_run"], "split into sub-shards"),
+            ("wrong --num-subs", base + ["--sub-index", "0", "--num-subs", "3", "--dry_run"], "--num-subs must be 4"),
+            ("--sub-index out of range", base + ["--sub-index", "4", "--num-subs", "4", "--dry_run"], "--num-subs must be 4"),
+            ("--sub-index without --num-subs", base + ["--sub-index", "0", "--dry_run"], "give both"),
+            ("--sub-index without --shard-index", ["--sub-index", "0", "--num-subs", "4"], "only together with"),
+            ("--freeze-subs with --sub-index", base + ["--sub-index", "0", "--num-subs", "4", "--freeze-subs", "4"],
+             "cannot be combined"),
+            ("sub-shard of an unsplit shard", ["--shard-index", "1", "--num-shards", "4", "--sub-index", "0",
+                                               "--num-subs", "4", "--dry_run"], "missing")]:
+        check(f"H refused: {name}", msg in str(run(argv)), str(run(argv)))
+    r = run(base + ["--sub-index", "1", "--num-subs", "4", "--dry_run"])
+    check("H dry run sub 1: its frozen size", r is None and f"sub 1/4: assigned {len(lists[1])}, done 0" in run.out,
+          run.out + str(r))
+    sp = s3.bulk_subs_path(2)
+    keep = sp.read_text(encoding="utf-8")
+    bad = json.loads(keep)
+    bad["cases"]["0"].append(bad["cases"]["1"].pop())
+    sp.write_text(json.dumps(bad), encoding="utf-8")
+    check("H corrupted shard2_subs.json refused", "corrupted" in str(run(base + ["--sub-index", "0", "--num-subs", "4",
+                                                                               "--dry_run"])))
+    sp.write_text(keep, encoding="utf-8")
+
+    FakeModels.calls = 0
+    run(base + ["--sub-index", "0", "--num-subs", "4", "--limit", "3"])
+    run(base + ["--sub-index", "1", "--num-subs", "4", "--limit", "2"])
+    s0, s1 = read(s3.bulk_shard_files(2, 0)["pass1"]), read(s3.bulk_shard_files(2, 1)["pass1"])
+    check("H runs: structured_pass1_shard2_sub0/1.jsonl, first cases of each frozen list, sub tags, same prompt/model",
+          FakeModels.calls == 5 and [x["case_id"] for x in s0] == lists[0][:3] and [x["case_id"] for x in s1] == lists[1][:2]
+          and all(x["sub_index"] == j and x["num_subs"] == 4 and x["subs_sha256"] == subs["cases_sha256"][:16]
+                  and x["shard_index"] == 2 and x["prompt_sha256"] == cfg["prompt_sha256"][:16] and x["model"] == s3.MODEL
+                  for j, xs in ((0, s0), (1, s1)) for x in xs), f"calls {FakeModels.calls}")
+    FakeModels.calls = 0
+    run(base + ["--sub-index", "0", "--num-subs", "4", "--limit", "2"])
+    s0 = read(s3.bulk_shard_files(2, 0)["pass1"])
+    check("H resume sub 0: next 2 cases, no duplicates", FakeModels.calls == 2 and [x["case_id"] for x in s0] == lists[0][:5])
+    check("H sub-shard request logs exist and count for the shared ceiling",
+          s3.bulk_shard_files(2, 0)["requests"].exists() and any(
+              "shard2_sub0" in str(p) for g in s2b.PROJECT_LOG_GLOBS for p in Path(".").glob(g)))
+    now = sum(x.get("attempts", 1) for x in s2b.today_rows(s2b.all_request_rows(s2b.PROJECT_LOG_GLOBS)))
+    ceil_log = Path("data/processed/step2/v2/requests_log_shard4.jsonl")
+    ceil_log.write_text(log_rows(478 - now))
+    FakeModels.calls = 0
+    run(base + ["--sub-index", "2", "--num-subs", "4"])
+    check("H shared ceiling: other logs at 478 today -> sub 2 makes exactly 2 calls", FakeModels.calls == 2,
+          f"calls {FakeModels.calls}")
+    ceil_log.unlink()
+
+    # merge with sub-shard files
+    f0 = s3.bulk_shard_files(2, 0)["pass1"]
+    tmpl = s0[0]
+    bad_lines = [json.dumps({**tmpl, "case_id": lists[1][-1]}),                                   # wrong_sub
+                 json.dumps({**tmpl, "case_id": lists[0][-1], "subs_sha256": "0" * 16}),          # sub_meta
+                 json.dumps({**tmpl, "case_id": lists[3][-1], "sub_index": 3})]                   # sub_meta (file sub0)
+    with open(f0, "a", encoding="utf-8") as f:
+        f.write("\n".join(bad_lines) + "\n")
+    with open(f2, "a", encoding="utf-8") as f:                                                     # sub record, plain file
+        f.write(json.dumps({**tmpl, "case_id": lists[3][-2]}) + "\n")
+    n_sub = len(s0) + len(s1) + len(read(s3.bulk_shard_files(2, 2)["pass1"]))
+    age(sorted(bulk.glob("structured_pass1_shard*.jsonl")))
+    before = len(read(bulk / "structured_pass1.jsonl"))
+    r = merge([])
+    after = read(bulk / "structured_pass1.jsonl")
+    rej = pd.read_csv(sd / "merge_rejected.csv")
+    rej = rej[rej["shard"].astype(str).str.startswith("2")]          # part F's bad lines stay in shard 3's file
+    check(f"H merge: the {n_sub} good sub-shard records appended, no duplicates",
+          r is None and len(after) == before + n_sub == len({x['case_id'] for x in after}), f"{r} {len(after)} {before} {n_sub}")
+    check("H rejected: wrong_sub, sub_meta x3 (wrong subs hash, wrong sub index, sub record in the plain file)",
+          sorted(rej["reason"]) == ["sub_meta", "sub_meta", "sub_meta", "wrong_sub"], str(sorted(rej["reason"])))
+    rep = (sd / "merge_report.md").read_text(encoding="utf-8")
+    check("H report: sub-shard table for shard 2", "Shard 2 sub-shards" in rep and "| 2 sub0 |" in rep
+          and "| 2 sub3 (no file) |" in rep, rep[:400])
+    fin = {x["case_id"] for x in read(bulk / "structured_final.jsonl")}
+    check("H final records include the sub-shard cases", {x["case_id"] for x in s0 + s1} <= fin)
+    r = merge([])
+    check("H re-merge: nothing appended", r is None and "appended to structured_pass1.jsonl: 0" in merge.out)
+    Path("odd").mkdir(exist_ok=True)
+    shutil.copy2(f0, "odd/structured_pass1_shard2_sub7.jsonl")
+    age(["odd/structured_pass1_shard2_sub7.jsonl"])
+    check("H merge refuses a sub index outside shard2_subs.json",
+          "outside" in str(merge(["--files", "odd/structured_pass1_shard2_sub7.jsonl"])))
+    shutil.copy2(f0, "odd/structured_pass1_shard1_sub0.jsonl")
+    age(["odd/structured_pass1_shard1_sub0.jsonl"])
+    check("H merge refuses a sub-shard file of an unsplit shard",
+          "missing" in str(merge(["--files", "odd/structured_pass1_shard1_sub0.jsonl"])))
 
 
 # ------------------------------------------------------------------ G. structure_v2 fallback
